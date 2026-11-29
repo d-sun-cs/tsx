@@ -1,6 +1,6 @@
 # FastTT / TSX 开发交接
 
-修订 **r55**，2026-11-24，Asia/Shanghai。本文件用于新agent准确继续开发，保存当前状态及必要依据；人读实现说明在 `docs/fasttt-lrc-design.md`。不需要旧聊天才能理解下面的目标、约束和下一步。
+修订 **r56**，2026-11-29，Asia/Shanghai。本文件用于新agent准确继续开发，保存当前状态及必要依据；人读实现说明在 `docs/fasttt-lrc-design.md`。不需要旧聊天才能理解下面的目标、约束和下一步。
 
 ## 0. 当前快照
 
@@ -11,7 +11,7 @@
 | TSX仓库 | `d-sun-cs/tsx`，`research/ceph-v18.2.7`，嵌在 `src/erasure-code/tsx` 的独立Git仓库。origin为 `git@github.com:d-sun-cs/tsx.git` |
 | 复现基线 | 已核对远端 `3c6be659a14a48cb87247b028c1ef87800b33c95`，包含r50分窗原地解码、r51复用加载和首写优化。r52为本机发布后复测记录。上一发布基线 `bb11837af1547de13cd8124e530b7d918e0071cf` 包含融合编码、可变偶数k和原始符号Redis键，r49测该产物。`19bd227` 保留旧摘要格式 |
 | M1 | `mode=fasttt` 在内存工具中运行真实G+/G−及组内XOR，局部优先后联合解码。尾部随片传递。`mode=fasttt-redis` 用Redis存尾部并输出k+4片等长分片。`mode=scaffold` 保留ISA-L对照 |
-| M2 | 与本文同一提交包含已构建和内存验证的 `tsx_mt` 原型，固定8+3。同一插件实例共享线程预算。当前支持编码、P0可用的单数据片恢复及校验重建 |
+| M2 | `bda0421` 包含已构建和内存验证的 `tsx_mt` 原型，固定8+3。同一插件实例共享线程预算。当前支持编码、P0可用的单数据片恢复及校验重建 |
 | 论文实验口径 | 每块2MiB（2048KiB），FastTT编码symbol固定256位（32B）。Ceph性能实验的普通FastTT与FastTT-LRC均采用Redis尾部模式 |
 | 验证 | Redis模式在2MiB默认片长通过全部298种一至三片擦除。AVX2及EPM、CFWP、NMA、TPS均已逐步落地并回归，见第6节 |
 | 系统边界 | FastTT-LRC的FastTT模式和 `tsx_mt` 均限内存工具。Redis模式等长布局已验证，集群侧的元数据生命周期和恢复尚待验证 |
@@ -146,6 +146,8 @@ done
 原 `repro/`、Python runner和 `run_end_to_end_tests.sh` 已删除，不恢复多层封装。all_test／vstart／general_test／stop等为旧集群脚本，当前不用；update_cmake会覆盖父CMake、update_docker_build会改父容器工具，也不用。当前Xeon8358与论文i9-14900K不同，ISA-L还会运行时选SIMD，单轮数值不能宣称论文性能比例复现；公开空镜像全新依赖构建未验证。
 
 ## 4. 当前代码与接口
+
+详细的中文源码讲解见 [FastTT-LRC CodeTour](../fasttt-lrc-codetour.md)。两条导览分别按数据结构和算法组织，可在字段定义与计算步骤之间往返。
 
 | 文件或函数 | 职责 |
 | --- | --- |
