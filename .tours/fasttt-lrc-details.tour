@@ -1,0 +1,133 @@
+{
+  "$schema": "https://aka.ms/codetour-schema",
+  "title": "FastTT-LRC 实现细节",
+  "description": "按问题查阅配置、片长、缓冲、方程和测试。",
+  "steps": [
+    {
+      "title": "细节索引",
+      "file": "ErasureCodePluginTsxLrc.cc",
+      "pattern": "^int ErasureCodePluginTsxLrc::factory\\(",
+      "description": "## 细节索引\n\n按你正在看的代码选择一项。每一步都能直接打开，适合回查一个字段或一段计算。\n\n| 想查的问题 | 入口 |\n| --- | --- |\n| `k`、片长和原始输入从哪里来 | [配置如何进入插件][#2] · [片长为什么按 32 B 对齐][#3] · [条带宽度由谁决定][#4] |\n| 校验缓冲怎么写，溢出的符号去哪 | [全局校验为什么有尾部][#6] · [校验位置何时直接写][#7] · [Redis 如何存取尾部][#8] |\n| 读哪些片，输入和输出 map 里是什么 | [修复计划何时需要读片][#11] · [读前选片怎样交给上层][#12] · [解码工作槽怎样判定有效][#13] |\n| 联合恢复内层为什么这么写 | [怎样选出独立方程][#15] · [窗口边界保留哪些字节][#18] · [递推结果怎样留在最终缓冲][#19] |\n| 怎样检查正确性、怎样计时 | [接口测试能验证什么][#20] · [内存 benchmark 怎样读结果][#21] |\n\n如果要先看完整编解码路径，可以回到 [条带布局][FastTT-LRC 核心流程#1]。"
+    },
+    {
+      "title": "配置如何进入插件",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^int ErasureCodeTsxLrc::init\\(",
+      "description": "## 配置如何进入插件\n\n内存脚本传 `-P k=8 -P m=2 -P locality=4`。benchmark 把每个 `键=值` 拆成字符串，存入 `profile`。Ceph 注册表通过工厂创建 `ErasureCodeTsxLrc`，把这里收到的 `profile` 交给 `init`。\n\n`to_int(\"k\", profile, &k, \"8\", ss)` 把 `k` 读成整数，缺省值是 8。支持 4～32 的偶数 `k`。偶数是为了让两组等长，最大值由 64 位移位系数限制。布局检查后，`k` 写进 `data_chunks`。\n\n`m=2` 固定计两份全局校验，两份局部校验由分组规则产生。`locality` 等于 `k/2`，总片数为 `k+4`。`fasttt` 和 `fasttt-redis` 共用计算代码，模式决定尾部放在哪里。"
+    },
+    {
+      "title": "片长为什么按 32 B 对齐",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^unsigned int ErasureCodeTsxLrc::get_chunk_size\\(",
+      "description": "## 片长为什么按 32 B 对齐\n\n本次输入 `object_size` 记作 `N`。基类按同一个长度 `B` 切出 `k` 个等长数据片，内核整块读写 32 B 的符号，所以 `B=32×q`，其中 `q` 是每片的符号数。\n\n**`stripe_alignment = k×32` 是总容量增加的最小步长。** 因为片长相同，`q` 每增加 1，就给每片多留一个 32 B 符号，`k` 片一共多容纳 `k×32` B。\n\n**`stripes` 算的是每片需要几个符号。** 总容量是 `q×stripe_alignment`，要装下 `N` 就取满足 `q×stripe_alignment ≥ N` 的最小整数 `q`。因此对 `N / stripe_alignment` 向上取整，再乘 32 B 得到片长。\n\n例如 `k=8`、`N=257 B`。每片一个符号只能装 256 B，每片两个符号能装 512 B，所以 `stripes=2`，`B=64 B`。函数一次算好片长，基类再按这个长度切片和补零。`max(1, stripes)` 让空输入也有非零片长。`N` 的来源见 [条带宽度由谁决定][#4]。"
+    },
+    {
+      "title": "条带宽度由谁决定",
+      "file": "coding_benchmark_lrc.sh",
+      "pattern": "^base=\\(taskset -c ",
+      "description": "## 条带宽度由谁决定\n\n**内存 benchmark。** 脚本默认希望每片 2048 KiB，固定 `k=8`，所以传 `-s 16777216`。这个 16 MiB 的缓冲一次交给 `encode`，基类以实际的 `raw.length()` 调用 `get_chunk_size`，得到 2 MiB。\n\n**Ceph 建池。** `stripe_unit` 提出希望每片多少字节，MON 的内置默认是 4 KiB。若 profile 显式设置此值，`normalize_profile` 用 `k × stripe_unit` 问插件实际需要的单片长度，检查是否符合请求。例如要求每片 4097 B 时，支持 32 B 对齐的插件需要 4128 B，显式配置会被拒绝。\n\n建池用实际片长乘 `k` 记录条带的数据宽度。假设 `k=8`、每片 4 KiB，64 KiB 对象就由 `ECUtil::encode` 拆成两条 32 KiB 的条带分别编码。同一片号的输出按顺序接起来。这样，`object_size` 在实际编码调用中就是当前缓冲长度。当前 `tsx_lrc` 通过内存工具运行。\n\n单片长度怎样算，见 [片长为什么按 32 B 对齐][#3]。"
+    },
+    {
+      "title": "编码前怎么切片",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^int ErasureCodeTsxLrc::encode_chunks\\(",
+      "description": "## 编码前怎么切片\n\n`ErasureCode::encode` 先从输入长度求出 `B`，然后在 `encode_prepare` 按 `i × B` 找每片起点。比如输入 32 KiB、每片 4 KiB，`D3` 从偏移 12 KiB 开始取 4 KiB。末尾没装满的槽补零。\n\n进入 `encode_chunks` 时，`encoded[0..7]` 已经是这八份数据，`encoded[8..11]` 预留给校验。函数检查各槽长度和连续性后填四份校验。调用方的 `want` 指最终要取哪些片，基类在编码成功后再按它筛结果。\n\n从这里接到 [一趟生成四份校验][FastTT-LRC 核心流程#2]，可看两次数据加载怎样供多份校验复用。"
+    },
+    {
+      "title": "全局校验为什么有尾部",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^char\\* prepare_global\\(",
+      "description": "## 全局校验为什么有尾部\n\n基类给各个输出槽先准备 `B` 字节。G+ 中 `D7` 后移 7 个符号，它最后一个符号写在原数据范围之后。完整 G+ 因此要多留 `7×32=224 B`。G− 的最大移位相同。\n\n`prepare_global` 在同一个片号的槽里换成一块长度 `B+224 B` 的连续缓冲。这个槽还没有有效校验值，所以可以直接替换。在 `B=4096` 时，偏移 0 到 4095 是主片，之后 224 B 是尾部。两种模式都先算完整的 G。\n\n看 [Redis 如何存取尾部][#8] 如何处理这段额外的校验。"
+    },
+    {
+      "title": "校验位置何时直接写",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^struct WrittenParity \\{",
+      "description": "## 校验位置何时直接写\n\n不同数据片对的移位贡献会写到同一份 G。`WrittenParity` 用 `begin/end` 记录已经写过的范围。`add_window` 将它与本次贡献范围求交。这样 `ParityWindow::add` 只需判断目标偏移落不落在交集内。\n\n按符号编号举例。若已写位置 0～16，这次更新 2～18，位置 2～16 要读取旧值再 XOR。位置 17、18 直接写入初值。相邻数据片对的写入起点差两个符号，每对至少覆盖两个符号，窗口间的写区也接得上，所以能用一段连续范围跟踪。\n\n这就是 [一趟生成四份校验][FastTT-LRC 核心流程#2] 中 `plus.add` 和 `minus.add` 区分首写与累加的依据。"
+    },
+    {
+      "title": "Redis 如何存取尾部",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^class RedisTails \\{",
+      "description": "## Redis 如何存取尾部\n\n`fasttt-redis` 需要返回和数据片等长的校验。编码先生成完整 G，`store` 将 G 的尾部写入 Redis。键由固定前缀、片号和 G 的前 32 B 组成，值从 `full+B` 开始。写入成功后才用 `splice` 把返回范围缩回 `B`。\n\n解码选中某份 G 的方程时，从已读的主片生成同一个键，取回尾部。局部修复只使用本组数据和 L，无需取尾部。若恢复了 G，其新尾部也要写入成功。缺键返回 `-ENOENT`，异常回复或长度不符返回 `-EIO`。\n\n公式里的同一个偏移怎样在两段之间选择，见 [主片和尾部怎么一起读][#9]。"
+    },
+    {
+      "title": "主片和尾部怎么一起读",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^struct ParityInput \\{",
+      "description": "## 主片和尾部怎么一起读\n\n`ParityInput` 让求解函数用同一套偏移读校验。片内模式的 `main` 指向完整 G。Redis 模式的 `main_size=B`，从偏移 `B` 起的字节在 `tail` 中。`size()` 把两段长度相加。\n\n例如 `B=4096`，`symbol_at(4064)` 从主片读最后一个符号，`symbol_at(4096)` 从 Redis 回复读第一个符号。若 `copy_window` 要从 4064 读 64 B，它从两段各拷 32 B 进当前窗口。超过完整校验范围的部分按零处理。这让解码能直接用两段已有的缓冲。"
+    },
+    {
+      "title": "局部组如何变成修复层",
+      "file": "ErasureCodeTsxLrc.h",
+      "pattern": "^  struct Layer \\{",
+      "description": "## 局部组如何变成修复层\n\n`layers_init` 从 `k` 生成数据编号，在 `k/2` 处分成两组。`Layer::data` 存一层的数据片号，`Layer::coding` 存这一层自己的校验片号。`k=8` 时全局层是 `0..7` 与 `8,9`，两局部层分别是 `0..3` 与 `10`、`4..7` 与 `11`。\n\n例如缺 `D5`，第二局部层剩 `4、6、7、11`，规划器把这些编号放进 `helpers`，`write_local` 就按这些编号拿到地址。修复层负责给规划器列成员。实际校验计算和恢复由 FastTT-LRC 内核处理。"
+    },
+    {
+      "title": "修复计划何时需要读片",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^int ErasureCodeTsxLrc::make_repair_plan\\(",
+      "description": "## 修复计划何时需要读片\n\n读前的规划只知道 `want` 和可用片号。`known` 从当前可用片开始，还加入候选步骤将来能生成的片。每个 `RepairStep` 记录该步的 `helpers`、`targets`，以及全局求解要用的校验编号。\n\n例如 `D0、L0` 都缺，先用 G+ 恢复 D0，再用 D0～D3 重建 L0。第二步的 `helpers` 含 D0，但它来自第一步。规划器从最终目标倒着追依赖，以每个必要步骤的 `helpers` 替换它生成的目标。最后只读 D1～D7 和 G+，这是 `plan.inputs`。\n\n反向保留的步骤再按执行顺序放进 `plan.steps`。见 [读前选片怎样交给上层][#12] 阅读前交给上层的部分。"
+    },
+    {
+      "title": "读前选片怎样交给上层",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^int ErasureCodeTsxLrc::_minimum_to_decode\\(",
+      "description": "## 读前选片怎样交给上层\n\n上层先告诉插件要哪些片（`want`）和当前能读到哪些片（`available`）。此时拿到的是编号。`_minimum_to_decode` 调用规划器，把 `plan.inputs` 交回去。例子中只修 D2，会返回 `{0,1,3,10}`。\n\nCeph 公共接口再为这些片号附上读取范围，OSD 后端据此安排读取。在内存 benchmark 中，测试程序用这些编号从已经编码好的 map 中挑输入。读回后 `decode_chunks` 根据实际收到的片重新生成计划。\n\n少读的是输入片。解码输出槽由基类另外准备，见 [解码工作槽怎样判定有效][#13]。"
+    },
+    {
+      "title": "解码工作槽怎样判定有效",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^int ErasureCodeTsxLrc::decode_chunks\\(",
+      "description": "## 解码工作槽怎样判定有效\n\n`chunks` 只含读回的片。`decoded` 由基类先填好工作槽，里面既有已读片的引用，也有尚未写入的空间。插件从 `chunks` 的键建立 `known`，每做完一步再把本步生成的目标并入 `known`。\n\n基类按第一份输入的长度预留槽。如果片内模式的第一份输入是 G，插件先减去它的尾长才得到数据片长 `B`。再按片号检查输入，并调整本步确实需要写出的目标槽。只恢复 D2 时，最后保留 `0、1、2、3、10`，其余未填的槽移除。\n\n两种模式下校验输入实际包含什么，见 [主片和尾部怎么一起读][#9]。"
+    },
+    {
+      "title": "单方程怎样还原移位",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^bool recover_single\\(",
+      "description": "## 单方程怎样还原移位\n\n`recover_single` 收到被选中的校验和已知数据的地址。假设用 G+ 恢复 D3，已知的 D2 在这条方程中后移 64 B，记在 `ShiftedInput::offset`。计算校验位置 160 时，要从 D2 偏移 `160−64=96` 取符号，代码先确认这个偏移在片内。\n\n重新算出的已知贡献与原校验 XOR，剩下缺片的移位值。假如要恢复的 D3 后移了 96 B，校验偏移 96 的剩余值就写到 D3 偏移 0。前后超出 D3 覆盖范围的位置，扣完已知项后应为零。\n\n这是 [全局恢复的分支][FastTT-LRC 核心流程#5] 里只求一片数据的那条路径。"
+    },
+    {
+      "title": "怎样选出独立方程",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^vector<int> choose_equations\\(",
+      "description": "## 怎样选出独立方程\n\n`choose_equations` 从已知的 `L0、L1、G+、G−` 中枚举校验组合。每次只试与缺失数据片数相同的组合，再用行列式判断能否唯一确定这些缺片。\n\n比如缺 D0、D1 时，L1 只包含 D4～D7。以 D0、D1 为两列，L1 这一行系数都是 0，因此 L0 和 L1 不能一起求出两片。L0、G+ 的移位关系不同，行列式非零。函数返回第一组可解的校验编号，规划器加上幸存数据，得到要读的片。\n\n矩阵的行、列和符号怎样对应片号，见 [移位系数怎样组成分子][#16]。"
+    },
+    {
+      "title": "移位系数怎样组成分子",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^using Matrix = array<array<Polynomial, 3>, 3>;",
+      "description": "## 移位系数怎样组成分子\n\n`make_matrix` 的一行对应一份已选校验，一列对应一份缺失数据。`z` 表示向后移一个 32 B 符号。`uint64_t` 的第 `s` 位表示是否含 `z^s`，例如 `0b11` 表示原位置 XOR 后移一位的结果。矩阵只存这些移位规则。\n\n同组双缺片时，L0 对 D0、D1 的一行是 `(1,1)`，G+ 的一行是 `(1,z)`。在 XOR 的代数下，同次项出现两次就抵消。行列式得到 `1 XOR z`，各行的余子式决定残差怎样进分子，所以 D0 用 `z·S XOR R`，D1 用 `S XOR R`。\n\n这样通用循环只需按标记的移位取残差，先拼出每个缺片的分子，再按公用除数递推。`k` 的上限来自位图容量，行列式最多累加两份全局移位，最高指数 `2×(k−1)`。\n\n可回 [同组双缺片求解][FastTT-LRC 核心流程#6] 看 `S`、`R` 从哪两份校验来。"
+    },
+    {
+      "title": "一次加载怎样扣两条方程",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^struct SubstitutionInput \\{",
+      "description": "## 一次加载怎样扣两条方程\n\n`recover_fasttt` 先为每个幸存数据片建 `SubstitutionInput`。`data` 指向原片。`outputs` 的前 `residual_count` 项指向相应方程的残差窗口，之后的项指向本步待重建的 G。每个地址已计入这份数据的校验移位，整片 G 的地址在处理本窗时再加 `begin`。\n\n比如恢复 D0、D1 时，读到 `D2[t]` 后，在 L0 的位置 `t` XOR 一次，在 G+ 的位置 `t+2` XOR 一次。已知值被从两条方程里扣掉，但符号只从原片加载一次。D4 属于另一组，所以它只参与 G+。\n\n已知贡献写到窗口的后段时怎样保留，见 [窗口边界保留哪些字节][#18]。"
+    },
+    {
+      "title": "窗口边界保留哪些字节",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^struct ResidualWindow \\{",
+      "description": "## 窗口边界保留哪些字节\n\n`ResidualWindow` 给每条方程存当前要用的一小段校验。已知数据 XOR 掉之后的值叫残差，例如 `S = L0 XOR D2 XOR D3`。联合求解还要访问当前窗口两边的字节。\n\n- **历史**保存较早的残差。例如求第 16 个符号时，`z·S` 还要用 S 的第 15 个符号。\n- **前视**接住提前写到将来位置的贡献。第一窗处理位置 0～15，`D3[15]` 对 G+ 的贡献却在位置 18，所以必须让它留到下一窗。\n\n`history` 由组合分子时要回看多远决定，`lookahead` 由幸存数据最远移到哪里决定。换窗时只移动仍需要的两段，再补入下一批校验字节。这样不用为每条方程存一整份残差副本。\n\n回 [联合恢复的内存路径][FastTT-LRC 核心流程#7] 可以接上联合恢复的整条内存路径。"
+    },
+    {
+      "title": "递推结果怎样留在最终缓冲",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^void divide_output_window\\(",
+      "description": "## 递推结果怎样留在最终缓冲\n\n`RecoveryColumn::output` 指向一个缺片的最终缓冲。代码用各行的余子式在这里组合分子，再沿这个地址求商。若除数的最低项带 `lead` 字节移位，就把分子偏移 `lead` 对齐到缺片偏移 0。\n\n以除数 `1 XOR z` 为例，这意味着 `X[t] XOR X[t−1] = N[t]`，`N` 是分子。先读位置 0 得到 `X[0]`，再把它 XOR 到位置 1。等处理位置 1 时，分子和前一项已经合在一起，读到的就是 `X[1]`。结果留在原地址。\n\n落到末尾之外的贡献 XOR 到 `column.tail`，最后与分子对应位置核对是否抵消。若本步也重建 G，同一个已解符号还会写到 `global_outputs` 所指的移位位置。\n\n相关方程可回看 [同组双缺片求解][FastTT-LRC 核心流程#6]。"
+    },
+    {
+      "title": "接口测试能验证什么",
+      "file": "TestErasureCodeTsxLrc.cc",
+      "pattern": "^int main\\(int argc, char\\*\\* argv\\)",
+      "description": "## 接口测试能验证什么\n\n`check_lrc.sh` 从 Ceph 注册表加载实际插件。它构造一段已知输入，用独立公式计算校验来核对输出。恢复时先移走指定片，只把规划选出的输入交给插件，再逐片比较长度和字节。\n\n测试还覆盖偶数 `k`、非整窗输入、输出槽清理、Redis 尾部、缺键与短值，以及守护进程环境对两种实验模式的限制。`257 B` 的用例会先检查 `get_chunk_size` 返回 64 B，再用实际切出的片验证流程。\n\n计时和选片日志从 [内存 benchmark 怎样读结果][#21] 看。"
+    },
+    {
+      "title": "内存 benchmark 怎样读结果",
+      "file": "coding_benchmark_lrc.sh",
+      "pattern": "^measure local-data decode 4 2$",
+      "description": "## 内存 benchmark 怎样读结果\n\n脚本固定 `8+2+2`，默认每片 2 MiB。`--decode-only-erased` 让 `want` 只包含人为移走的片，`--use-minimum` 使解码只拿到规划选出的输入。随机数据预验通过后，再单独执行计时。\n\n`local-data` 修 D2，检查辅助片数是 4、字节数是 8 MiB。`joint-pair` 修 D0、D1，检查辅助片数是 8。使用片内模式时，日志的 `helper_bytes` 还会计入已读 G 的尾部。吞吐则按八份原始数据片的总量折算。\n\n测试的单片大小怎样换算成 `-s`，见 [条带宽度由谁决定][#4]。"
+    }
+  ]
+}

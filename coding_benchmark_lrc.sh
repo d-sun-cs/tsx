@@ -4,15 +4,15 @@ set -euo pipefail
 paper_chunk_kib=2048
 default_mode=fasttt-redis
 if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
-  echo "Usage: bash coding_benchmark_lrc.sh [chunk-KiB=$paper_chunk_kib] [iterations-per-case=2000] [scaffold|fasttt|fasttt-redis]"
+  echo "Usage: bash coding_benchmark_lrc.sh [chunk-KiB=$paper_chunk_kib] [iterations-per-case=2000] [fasttt|fasttt-redis]"
   echo "Tests fixed 8+2+2. Default mode is $default_mode, using loopback REDIS_PORT (default 6379)."
   echo "Paper experiments use 2 MiB per shard. Other sizes are for development checks."
   exit 0
 fi
 [[ $# -le 3 ]] || { echo "Expected chunk-KiB [iterations] [mode]" >&2; exit 2; }
 chunk=${1:-$paper_chunk_kib}; iterations=${2:-2000}; mode=${3:-$default_mode}
-[[ "$mode" == scaffold || "$mode" == fasttt || "$mode" == fasttt-redis ]] || {
-  echo "Expected scaffold, fasttt or fasttt-redis" >&2; exit 2;
+[[ "$mode" == fasttt || "$mode" == fasttt-redis ]] || {
+  echo "Expected fasttt or fasttt-redis" >&2; exit 2;
 }
 [[ "$chunk" =~ ^[1-9][0-9]*$ && "$chunk" -le 209715 && "$iterations" =~ ^[1-9][0-9]*$ ]] || {
   echo "Expected positive chunk-KiB and iterations" >&2; exit 2;
@@ -44,9 +44,8 @@ run() {
     tail -40 "$log" >&2; echo "FAILED: $log" >&2; exit 1
   fi
 }
-# Every single/double erasure, plus all triples in FastTT mode.
-expected_counts=(12 66)
-if [[ "$mode" != scaffold ]]; then expected_counts+=(220); fi
+# Every single, double and triple erasure.
+expected_counts=(12 66 220)
 checked=0
 for i in "${!expected_counts[@]}"; do
   e=$((i+1)); expected=${expected_counts[i]}
@@ -95,29 +94,17 @@ measure() {
 measure encode encode 0
 measure local-data decode 4 2
 measure local-parity decode 4 10
-if [[ "$mode" != scaffold ]]; then
-  measure joint-pair decode 8 0 1
-  measure global-then-local decode 8 0 10
-  measure joint-triple decode 8 0 1 2
-  rejected=('0 1 8 9')
-else
-  measure global-pair decode 8 0 1
-  measure global-then-local decode 9 0 10
-  measure three-erasures decode 9 0 4 8
-  rejected=('0 1 2' '0 1 8')
-fi
-for faults in "${rejected[@]}"; do
-  read -r -a ids <<< "$faults"
-  args=(); for id in "${ids[@]}"; do args+=(--erased "$id"); done
-  name=reject-${faults// /-}
-  cmd=("${base[@]}" -w decode "${args[@]}" -i 1 --verify --input-pattern random)
-  printf '%q ' "${cmd[@]}" >> "$out/commands.log"; printf '\n' >> "$out/commands.log"
-  if "${cmd[@]}" > "$out/$name.log" 2>&1; then status=0; else status=$?; fi
-  [[ "$status" == 251 ]] && grep -Fxq 'minimum_to_decode failed: -5' "$out/$name.log" || {
-    cat "$out/$name.log" >&2; echo "Expected -EIO for $faults, got $status" >&2; exit 1;
-  }
-  printf '%s,1,EXPECTED_REJECTION\n' "$name" >> "$out/checks.csv"
-  echo "EXPECTED_REJECTION $mode planner: $faults"
-done
-echo "PASS: $checked byte-checked repairs, ${#rejected[@]} expected rejections, 6 timing cases. Logs and CSV: $out"
+measure joint-pair decode 8 0 1
+measure global-then-local decode 8 0 10
+measure joint-triple decode 8 0 1 2
+name=reject-0-1-8-9
+cmd=("${base[@]}" -w decode --erased 0 --erased 1 --erased 8 --erased 9 -i 1 --verify --input-pattern random)
+printf '%q ' "${cmd[@]}" >> "$out/commands.log"; printf '\n' >> "$out/commands.log"
+if "${cmd[@]}" > "$out/$name.log" 2>&1; then status=0; else status=$?; fi
+[[ "$status" == 251 ]] && grep -Fxq 'minimum_to_decode failed: -5' "$out/$name.log" || {
+  cat "$out/$name.log" >&2; echo "Expected -EIO for 0 1 8 9, got $status" >&2; exit 1;
+}
+printf '%s,1,EXPECTED_REJECTION\n' "$name" >> "$out/checks.csv"
+echo "EXPECTED_REJECTION $mode planner: 0 1 8 9"
+echo "PASS: $checked byte-checked repairs, 1 expected rejection, 6 timing cases. Logs and CSV: $out"
 echo "Timing includes selection/allocation; stripe_GiB_s counts all 8 data shards, not helper I/O."

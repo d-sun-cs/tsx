@@ -3,19 +3,19 @@
 ## 在 VS Code 中播放
 
 1. 将 TSX 仓库作为工作区文件夹打开。单独阅读时用 **File → Open Folder…** 打开 `src/erasure-code/tsx`。如果当前已经打开整个 Ceph，可以用 **File → Add Folder to Workspace…** 把同一个 `tsx` 目录加入当前工作区。
-2. 在资源管理器的 **CodeTour** 区域展开 **FastTT-LRC 数据结构** 或 **FastTT-LRC 算法流程**。也可以从命令面板运行 **CodeTour: Start Tour**。若刚加入目录，导览列表尚未刷新，可运行 **Developer: Reload Window**。
-3. 用步骤里的 **Next / Previous** 顺序阅读，或直接从侧栏选一项。算法导览的第一步有布局、编码、恢复、实验的跳转入口。
+2. 在资源管理器的 **CodeTour** 区域展开 **FastTT-LRC 核心流程**，从 **条带布局** 开始。也可以从命令面板运行 **CodeTour: Start Tour**。刚加入目录时若列表尚未刷新，可运行 **Developer: Reload Window**。
+3. 用 **Next / Previous** 顺序阅读。正文标题在 CodeTour 的步骤编号下方。需要回查某项实现时，可以打开 **FastTT-LRC 实现细节**，从 **细节索引** 选相应主题。
 
 CodeTour 从已打开的各工作区根目录查找 `.tours`，并以导览所属的工作区根解析源码文件。两份导览都存放在 TSX 根的 `.tours` 下。[CodeTour 官方格式与播放说明](https://github.com/microsoft/codetour/blob/main/README.md#tour-files)
 
-## 两条平级路线
+## 核心流程与实现细节
 
-| 导览 | 适合什么时候读 |
+| 导览 | 内容 |
 | --- | --- |
-| [数据结构](../.tours/fasttt-lrc-data.tour) | 查一个片号、字段或地址的含义。覆盖 `Layout`、`Layer`、`RepairPlan`、移位系数及联合解码的缓冲。 |
-| [算法流程](../.tours/fasttt-lrc.tour) | 从公开入口走一次写入或修复。覆盖融合编码、局部选片、ISA 对照、D0 与 D1 联合求解及内存验证。 |
+| [核心流程](../.tours/fasttt-lrc.tour) | 7 步。先看 8+2+2 的布局和如何一趟写完四份校验，再用 `D2` 与 `D0+D1` 两个例子跟完选片、局部恢复和联合恢复。 |
+| [实现细节](../.tours/fasttt-lrc-details.tour) | 按问题查阅。包含 `k/m`、片长对齐、校验尾部、修复规划、方程和窗口缓冲，以及测试。 |
 
-步骤里的链接可以跨导览。例如在算法的 **融合编码** 里点 **看首写区间如何表示**，就能读 `WrittenParity` 的字段和例子，再用 **回到 write_parities 的 plus.add / minus.add** 回编码循环。联合主循环也可以往返查看 `ParityInput`、`ResidualWindow` 和 `RecoveryColumn`。当一个结构被多个算法使用时，结构步骤会列出各个返回入口。
+例如查看 `get_chunk_size()` 时，打开 **片长为什么按 32 B 对齐**，即可用 257 B 输入跟到 `stripe_alignment`、`stripes` 和最终片长。若要查输入长度来自哪里，再点 **条带宽度由谁决定**。链接文字与目标步骤标题相同。
 
 要临时查看任意符号，可以在 VS Code 里用 **Peek Definition** 留在当前编辑位置，或用 **Go to Definition** 跳转，再用 **Go Back** 返回。CodeTour 的 **Previous** 则回到当前导览的上一步。[CodeTour 跨导览链接规则](https://github.com/microsoft/codetour/blob/main/README.md#tour-references)
 
@@ -23,4 +23,4 @@ CodeTour 从已打开的各工作区根目录查找 `.tours`，并以导览所�
 
 ## 更新导览
 
-`.tour` 的 `steps` 用 `file` 指定相对 TSX 根的文件，`pattern` 匹配唯一的函数签名、结构体或关键循环，`description` 保存 Markdown 讲解。源码增减行时会重新匹配锚点。调整步骤顺序、导览标题或源码名称时，检查同导览的 `[文字][#N]`、跨导览的 `[文字][导览标题#N]` 与源码锚点。
+主流程只铺出读懂算法所需的输入、决策和结果，沿同一组片号举例。实现细节每步解决一个问题，给出必要的理由和用例。用 `file` 和 `pattern` 定位源码，用 `title` 提供侧栏标题，正文第一行也写 `## 步骤标题`。调整标题或顺序后，检查同导览和跨导览的跳转文字及编号。

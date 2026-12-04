@@ -197,7 +197,7 @@ if(WITH_TESTS)
   target_include_directories(ceph_test_erasure_code_tsx_lrc PRIVATE "${HIREDIS_INCLUDE_DIR}")
   target_link_libraries(ceph_test_erasure_code_tsx_lrc
     ceph-common global ${CMAKE_DL_LIBS} ${HIREDIS_LIB})
-  add_dependencies(ceph_test_erasure_code_tsx_lrc ec_tsx_lrc ec_isa)
+  add_dependencies(ceph_test_erasure_code_tsx_lrc ec_tsx_lrc)
 
   add_executable(ceph_test_erasure_code_tsx_mt TestErasureCodeTsxMt.cc)
   target_include_directories(ceph_test_erasure_code_tsx_mt PRIVATE "${HIREDIS_INCLUDE_DIR}")

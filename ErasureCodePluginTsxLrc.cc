@@ -3,12 +3,12 @@
 #include "ErasureCodePluginTsxLrc.h"
 #include "ErasureCodeTsxLrc.h"
 
-int ErasureCodePluginTsxLrc::factory(const std::string& directory,
+int ErasureCodePluginTsxLrc::factory(const std::string&,
                                    ceph::ErasureCodeProfile& profile,
                                    ceph::ErasureCodeInterfaceRef* erasure_code,
                                    std::ostream* ss)
 {
-  auto* code = new ErasureCodeTsxLrc(directory);
+  auto* code = new ErasureCodeTsxLrc();
   int r = code->init(profile, ss);
   if (r) {
     delete code;

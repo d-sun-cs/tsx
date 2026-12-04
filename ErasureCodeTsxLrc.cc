@@ -15,7 +15,6 @@
 #include <immintrin.h>
 #include "common/code_environment.h"
 #include "include/buffer.h"
-#include "erasure-code/ErasureCodePlugin.h"
 
 using namespace std;
 using namespace ceph;
@@ -216,16 +215,14 @@ void visit_shifted_sum(span<const ShiftedInput> inputs, size_t size,
   visit_edge(max(interior_begin, size), length);
 }
 
-void write_local(int target, const vector<int>& group, unsigned size,
+void write_local(int target, const set<int>& helpers, unsigned size,
                  map<int, bufferlist>& work)
 {
   char* output = work.at(target).c_str();
   array<ShiftedInput, max_data_chunks / 2> inputs;
   unsigned index = 0;
-  for (int id : group) {
-    if (id != target) {
-      inputs[index++] = {work.at(id).c_str(), 0};
-    }
+  for (int id : helpers) {
+    inputs[index++] = {work.at(id).c_str(), 0};
   }
   if (index != 4) {
     visit_shifted_sum(span(inputs.data(), index), size, size,
@@ -783,8 +780,8 @@ set<int> ids_of(const map<int, bufferlist>& chunks)
 int ErasureCodeTsxLrc::init(ErasureCodeProfile& profile, ostream* ss)
 {
   const auto& mode = profile["mode"];
-  if (mode != "scaffold" && mode != "fasttt" && mode != "fasttt-redis") {
-    *ss << "tsx_lrc requires mode=scaffold, mode=fasttt or mode=fasttt-redis";
+  if (mode != "fasttt" && mode != "fasttt-redis") {
+    *ss << "tsx_lrc requires mode=fasttt or mode=fasttt-redis";
     return -EINVAL;
   }
   int k, m, locality;
@@ -803,8 +800,7 @@ int ErasureCodeTsxLrc::init(ErasureCodeProfile& profile, ostream* ss)
     return -EINVAL;
   }
   data_chunks = k;
-  fasttt = mode != "scaffold";
-  if (fasttt && g_code_env != CODE_ENVIRONMENT_UTILITY &&
+  if (g_code_env != CODE_ENVIRONMENT_UTILITY &&
       g_code_env != CODE_ENVIRONMENT_UTILITY_NODOUT) {
     *ss << "tsx_lrc FastTT modes are experimental and require an in-memory utility";
     return -EOPNOTSUPP;
@@ -820,49 +816,28 @@ int ErasureCodeTsxLrc::init(ErasureCodeProfile& profile, ostream* ss)
     *ss << "redis-port requires mode=fasttt-redis";
     return -EINVAL;
   }
-  r = layers_init(ss);
-  if (r) {
-    return r;
-  }
+  layers_init();
   return ErasureCode::init(profile, ss);
 }
 
-int ErasureCodeTsxLrc::layers_init(ostream* ss)
+void ErasureCodeTsxLrc::layers_init()
 {
   const Layout layout{data_chunks};
-  layers.clear();
   vector<int> data(layout.k);
   iota(data.begin(), data.end(), 0);
   const auto middle = data.begin() + layout.group_size();
-  layers.push_back({data, {layout.k, layout.k + 1}, {}, {}});
-  layers.push_back({{data.begin(), middle}, {layout.local_id(0)}, {}, {}});
-  layers.push_back({{middle, data.end()}, {layout.local_id(1)}, {}, {}});
-  for (auto& layer : layers) {
-    layer.chunks = layer.data;
-    layer.chunks.insert(layer.chunks.end(), layer.coding.begin(), layer.coding.end());
-    if (fasttt) {
-      continue;
-    }
-    ErasureCodeProfile child{{"plugin", "isa"},
-      {"technique", layer.coding.size() == 2 ? "cauchy" : "reed_sol_van"},
-      {"k", std::to_string(layer.data.size())}, {"m", std::to_string(layer.coding.size())}};
-    int r = ErasureCodePluginRegistry::instance().factory(
-      "isa", directory, child, &layer.erasure_code, ss);
-    if (r) {
-      return r;
-    }
-  }
-  return 0;
+  layers = {
+    {data, {layout.k, layout.k + 1}},
+    {{data.begin(), middle}, {layout.local_id(0)}},
+    {{middle, data.end()}, {layout.local_id(1)}},
+  };
 }
 
 unsigned int ErasureCodeTsxLrc::get_chunk_size(unsigned int object_size) const
 {
-  if (fasttt) {
-    const unsigned stripe_alignment = data_chunks * shift_bytes;
-    const auto stripes = (uint64_t{object_size} + stripe_alignment - 1) / stripe_alignment;
-    return max<uint64_t>(1, stripes) * shift_bytes;
-  }
-  return layers.empty() ? 0 : layers.front().erasure_code->get_chunk_size(object_size);
+  const unsigned stripe_alignment = data_chunks * shift_bytes;
+  const auto stripes = (uint64_t{object_size} + stripe_alignment - 1) / stripe_alignment;
+  return max<uint64_t>(1, stripes) * shift_bytes;
 }
 
 bool ErasureCodeTsxLrc::valid_ids(const set<int>& ids) const
@@ -885,9 +860,10 @@ int ErasureCodeTsxLrc::make_repair_plan(const set<int>& want,
     bool progress = false;
     for (int i = static_cast<int>(layers.size()) - 1; i >= 0; --i) {
       RepairStep step{static_cast<unsigned int>(i), {}, {}, {}};
-      if (fasttt && i == 0) {
+      const auto& layer = layers[i];
+      if (i == 0) {
         vector<int> missing;
-        for (int id : layers[i].data) {
+        for (int id : layer.data) {
           if (known.count(id)) {
             step.helpers.insert(id);
           } else {
@@ -905,7 +881,7 @@ int ErasureCodeTsxLrc::make_repair_plan(const set<int>& want,
           step.helpers.insert(step.equations.begin(), step.equations.end());
           step.targets.insert(missing.begin(), missing.end());
         }
-        for (int id : layers[i].coding) {
+        for (int id : layer.coding) {
           if (want.count(id) && !known.count(id)) {
             step.targets.insert(id);
           }
@@ -914,10 +890,12 @@ int ErasureCodeTsxLrc::make_repair_plan(const set<int>& want,
           continue;
         }
       } else {
-        for (int id : layers[i].chunks) {
+        for (int id : layer.data) {
           (known.count(id) ? step.helpers : step.targets).insert(id);
         }
-        if (step.targets.empty() || step.targets.size() > layers[i].coding.size()) {
+        const int parity = layer.coding.front();
+        (known.count(parity) ? step.helpers : step.targets).insert(parity);
+        if (step.targets.size() != 1) {
           continue;
         }
       }
@@ -971,7 +949,7 @@ int ErasureCodeTsxLrc::encode_chunks(const set<int>& want,
   }
   const Layout layout{data_chunks};
   const auto size = encoded->begin()->second.length();
-  if (fasttt && (size % shift_bytes || size > numeric_limits<unsigned>::max() - layout.tail_size())) {
+  if (size % shift_bytes || size > numeric_limits<unsigned>::max() - layout.tail_size()) {
     return -EINVAL;
   }
   for (const auto& chunk : *encoded) {
@@ -980,31 +958,9 @@ int ErasureCodeTsxLrc::encode_chunks(const set<int>& want,
       return -EINVAL;
     }
   }
-  if (fasttt) {
-    write_parities<true>(layout, size, *encoded);
-    RedisTails tails(redis_port, layout);
-    return tails.enabled() ? tails.store({layout.k, layout.k + 1}, size, *encoded) : 0;
-  }
-  for (const auto& layer : layers) {
-    map<int, bufferlist> layer_encoded;
-    set<int> layer_want;
-    for (unsigned int j = 0; j < layer.chunks.size(); ++j) {
-      auto chunk = encoded->find(layer.chunks[j]);
-      if (chunk == encoded->end() || chunk->second.length() == 0) {
-        return -EINVAL;
-      }
-      layer_encoded[j] = chunk->second;
-      layer_want.insert(j);
-    }
-    int r = layer.erasure_code->encode_chunks(layer_want, &layer_encoded);
-    if (r) {
-      return r;
-    }
-    for (unsigned int j = 0; j < layer.chunks.size(); ++j) {
-      (*encoded)[layer.chunks[j]] = std::move(layer_encoded[j]);
-    }
-  }
-  return 0;
+  write_parities<true>(layout, size, *encoded);
+  RedisTails tails(redis_port, layout);
+  return tails.enabled() ? tails.store({layout.k, layout.k + 1}, size, *encoded) : 0;
 }
 
 int ErasureCodeTsxLrc::decode_chunks(const set<int>& want,
@@ -1027,13 +983,13 @@ int ErasureCodeTsxLrc::decode_chunks(const set<int>& want,
   const Layout layout{data_chunks};
   const auto& first = *chunks.begin();
   const auto prepared_size = first.second.length();
-  const bool inline_tails = fasttt && !redis_port;
+  const bool inline_tails = !redis_port;
   const unsigned tail = inline_tails && layout.is_global(first.first) ? layout.tail_size() : 0;
   if (prepared_size <= tail) {
     return fail(-EINVAL);
   }
   const auto size = prepared_size - tail;
-  if (fasttt && (size % shift_bytes || size > numeric_limits<unsigned>::max() - layout.tail_size())) {
+  if (size % shift_bytes || size > numeric_limits<unsigned>::max() - layout.tail_size()) {
     return fail(-EINVAL);
   }
   const auto expected_length = [inline_tails, size, layout](int id) {
@@ -1055,52 +1011,28 @@ int ErasureCodeTsxLrc::decode_chunks(const set<int>& want,
   RedisTails tails(redis_port, layout);
   set<int> rebuilt_globals;
   for (const auto& step : plan.steps) {
-    const auto& layer = layers[step.layer];
-    if (fasttt) {
-      for (int id : step.targets) {
-        auto& output = decoded->at(id);
-        const auto length = expected_length(id);
-        if (output.length() != length) {
-          output.clear();
-          output.push_back(buffer::create_aligned(length, shift_bytes));
-        }
+    for (int id : step.targets) {
+      auto& output = decoded->at(id);
+      const auto length = expected_length(id);
+      if (output.length() != length) {
+        output.clear();
+        output.push_back(buffer::create_aligned(length, shift_bytes));
       }
-      if (step.layer == 0) {
-        r = recover_fasttt(layout, step.equations, step.helpers, step.targets, size, *decoded, tails);
-        if (r) {
-          return fail(r);
-        }
-        if (tails.enabled()) {
-          for (int id : step.targets) {
-            if (layout.is_global(id)) {
-              rebuilt_globals.insert(id);
-            }
+    }
+    if (step.layer == 0) {
+      r = recover_fasttt(layout, step.equations, step.helpers, step.targets, size, *decoded, tails);
+      if (r) {
+        return fail(r);
+      }
+      if (tails.enabled()) {
+        for (int id : step.targets) {
+          if (layout.is_global(id)) {
+            rebuilt_globals.insert(id);
           }
         }
-      } else {
-        write_local(*step.targets.begin(), layer.chunks, size, *decoded);
       }
-      known.insert(step.targets.begin(), step.targets.end());
-      continue;
-    }
-    map<int, bufferlist> layer_chunks, layer_decoded;
-    set<int> layer_want;
-    for (unsigned int j = 0; j < layer.chunks.size(); ++j) {
-      int id = layer.chunks[j];
-      layer_decoded[j] = decoded->at(id);
-      if (step.helpers.count(id)) {
-        layer_chunks[j] = decoded->at(id);
-      }
-      if (step.targets.count(id)) {
-        layer_want.insert(j);
-      }
-    }
-    r = layer.erasure_code->decode_chunks(layer_want, layer_chunks, &layer_decoded);
-    if (r) {
-      return fail(r);
-    }
-    for (unsigned int j = 0; j < layer.chunks.size(); ++j) {
-      (*decoded)[layer.chunks[j]] = layer_decoded[j];
+    } else {
+      write_local(*step.targets.begin(), step.helpers, size, *decoded);
     }
     known.insert(step.targets.begin(), step.targets.end());
   }

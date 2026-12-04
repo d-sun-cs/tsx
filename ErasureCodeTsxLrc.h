@@ -6,9 +6,6 @@
 
 class ErasureCodeTsxLrc final : public ceph::ErasureCode {
 public:
-  explicit ErasureCodeTsxLrc(const std::string& directory)
-    : directory(directory) {}
-
   int init(ceph::ErasureCodeProfile& profile, std::ostream* ss) override;
   unsigned int get_chunk_count() const override { return data_chunks + 4; }
   unsigned int get_data_chunk_count() const override { return data_chunks; }
@@ -27,8 +24,6 @@ private:
   struct Layer {
     std::vector<int> data;
     std::vector<int> coding;
-    std::vector<int> chunks;
-    ceph::ErasureCodeInterfaceRef erasure_code;
   };
   struct RepairStep {
     unsigned int layer;
@@ -41,12 +36,10 @@ private:
     std::vector<RepairStep> steps;
   };
 
-  std::string directory;
   std::vector<Layer> layers;
   int data_chunks = 8;
-  bool fasttt = false;
   int redis_port = 0;
-  int layers_init(std::ostream* ss);
+  void layers_init();
   int make_repair_plan(const std::set<int>& want,
                        const std::set<int>& available,
                        RepairPlan* plan) const;

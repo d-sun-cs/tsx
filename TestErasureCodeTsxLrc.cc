@@ -97,24 +97,6 @@ static void repair(ErasureCodeInterfaceRef code, const Chunks& all,
   }
 }
 
-static bool unsupported_triple(const set<int>& erased)
-{
-  vector<int> data;
-  unsigned globals = 0;
-  for (int id : erased) {
-    if (id < 8) {
-      data.push_back(id);
-    } else if (id < 10) {
-      ++globals;
-    }
-  }
-  // A layer-by-layer two-parity scaffold cannot solve these jointly.
-  // This is a planner boundary, not a claim of mathematical unsolvability.
-  return erased.size() == 3 && !data.empty() &&
-    data.front()/4 == data.back()/4 &&
-    (data.size() == 3 || (data.size() == 2 && globals == 1));
-}
-
 static string reference_parity(const string& bytes, unsigned size, int k, int parity)
 {
   string expected(size + (parity < k + 2 ? (k - 1) * 32 : 0), '\0');
@@ -134,6 +116,8 @@ static void test_fasttt(const string& directory)
 {
   auto code = load(directory, {{"mode", "fasttt"}});
   check(code->get_profile().at("mode") == "fasttt", "mode identity lost");
+  check(code->get_data_chunk_count() == 8 && code->get_chunk_count() == 12 &&
+        code->get_coding_chunk_count() == 4, "incorrect 8+2+2 layout");
   unsigned recovered = 0;
   for (unsigned length : {0, 257, 8 * 17 * 32, 8 * 4096, 8 * 65536}) {
     const unsigned size = code->get_chunk_size(length);
@@ -163,11 +147,26 @@ static void test_fasttt(const string& directory)
       check(original[parity] == reference_parity(bytes, size, 8, parity),
             "FastTT parity or tail differs at shard " + to_string(parity));
     }
+    repair(code, all, {}, {2}, true, {2});
     repair(code, all, {2,11}, {2}, true, {0,1,3,10});
+    Chunks local_inputs{{0, all.at(0)}, {1, all.at(1)}, {3, all.at(3)}, {10, all.at(10)}};
+    Chunks local_outputs;
+    check(code->decode({2}, local_inputs, &local_outputs, 0) == 0 &&
+          local_outputs.size() == 5 && local_outputs.at(2).contents_equal(all.at(2)),
+          "invalid local output or unfilled slots retained");
+    repair(code, all, {2}, {0,1,2,3,4,5,6,7}, true, {0,1,3,4,5,6,7,10});
+    repair(code, all, {10}, {10}, true, {0,1,2,3});
     repair(code, all, {0,1}, {0,1}, true, {2,3,4,5,6,7,8,10});
+    repair(code, all, {0,10}, {0,10}, true, {1,2,3,4,5,6,7,8});
     repair(code, all, {0,1,8}, {0,1,8}, true, {2,3,4,5,6,7,9,10});
     repair(code, all, {0,1,2}, {0,1,2}, true, {3,4,5,6,7,8,9,10});
     repair(code, all, {0,1,8,9}, {0,1}, false);
+    Chunks parity_only;
+    check(code->encode({8,9,10,11}, raw, &parity_only) == 0 &&
+          parity_only.size() == 4, "inherited encode did not filter outputs");
+    for (const auto& entry : parity_only) {
+      check(entry.second.contents_equal(all.at(entry.first)), "parity-only bytes differ");
+    }
     for (unsigned mask = 1; mask < (1u << 12); ++mask) {
       if (__builtin_popcount(mask) > 3) {
         continue;
@@ -194,10 +193,16 @@ static void test_fasttt(const string& directory)
     check(code->decode_concat(selected, &concatenated) == 0 &&
           concatenated.to_str() == bytes, "FastTT decode_concat returned wrong padded data");
 
+    Chunks decoded;
+    check(code->decode({12}, all, &decoded, 0) == -EINVAL, "invalid ID accepted");
+    check(code->decode({}, {}, &decoded, 0) == 0 && decoded.empty(), "empty want failed");
+    Chunks unprepared;
+    check(code->encode_chunks(all_ids(), &unprepared) == -EINVAL,
+          "low-level encode accepted unprepared buffers");
+
     bufferlist truncated;
     truncated.substr_of(all.at(8), 0, size);
     selected[8] = std::move(truncated);
-    Chunks decoded;
     check(code->decode({0,1}, selected, &decoded, 0) == -EINVAL && decoded.empty(),
           "FastTT accepted a truncated global shard");
 
@@ -325,7 +330,7 @@ static void test_variable_layout(const string& directory, const string& mode, co
       check(code->get_data_chunk_count() == unsigned(k) &&
             code->get_chunk_count() == unsigned(k + 4) &&
             code->get_profile().at("locality") == to_string(k / 2), "wrong layout");
-      const unsigned size = mode == "scaffold" ? 4096 : 17 * 32;
+      const unsigned size = 17 * 32;
       string bytes(k * size, '\0');
       mt19937 rng(k);
       for (char& byte : bytes) {
@@ -343,23 +348,20 @@ static void test_variable_layout(const string& directory, const string& mode, co
       for (int id = k; id < k + 4; ++id) {
         const auto actual = encoded.at(id).to_str();
         const auto expected = reference_parity(bytes, size, k, id);
-        if (id >= k + 2 || mode == "fasttt") {
-          check(actual == expected, "incorrect parity");
-        } else if (mode == "fasttt-redis") {
-          check(actual == expected.substr(0, size),
-                "incorrect Redis parity prefix or physical length");
-        }
+        const bool stores_tail = id < k + 2 && mode == "fasttt-redis";
+        check(actual == (stores_tail ? expected.substr(0, size) : expected),
+              "incorrect parity or physical length");
       }
       auto helpers = all_ids(k);
       helpers.erase(0);
       helpers.erase(1);
       helpers.insert(k);
-      helpers.insert(mode == "scaffold" ? k + 1 : k + 2);
+      helpers.insert(k + 2);
       repair(code, encoded, {0,1}, {0,1}, true, helpers);
       repair(code, encoded, {k-1}, {k-1}, true);
-      repair(code, encoded, {k-2,k-1,k}, {k-2,k-1,k}, mode != "scaffold");
+      repair(code, encoded, {k-2,k-1,k}, {k-2,k-1,k}, true);
       if (k >= 6) {
-        repair(code, encoded, {k-3,k-2,k-1}, {k-3,k-2,k-1}, mode != "scaffold");
+        repair(code, encoded, {k-3,k-2,k-1}, {k-3,k-2,k-1}, true);
       }
       repair(code, encoded, {k,k+1,k+2,k+3}, {k,k+1,k+2,k+3}, true, all_ids(k));
     } catch (const exception& error) {
@@ -390,8 +392,7 @@ int main(int argc, char** argv)
     if (check_daemon) {
       load(directory, {{"mode", "fasttt"}}, -EOPNOTSUPP);
       load(directory, {{"mode", "fasttt-redis"}}, -EOPNOTSUPP);
-      load(directory, {{"mode", "scaffold"}});
-      cout << "PASS tsx_lrc daemon profile: experimental FastTT format rejected, scaffold accepted" << endl;
+      cout << "PASS tsx_lrc daemon profile: both FastTT modes rejected" << endl;
       return 0;
     }
     if (check_redis) {
@@ -401,119 +402,15 @@ int main(int argc, char** argv)
     }
     load(directory, {}, -EINVAL);
     load(directory, {{"mode","unknown"}}, -EINVAL);
+    load(directory, {{"mode","scaffold"}}, -EINVAL);
     load(directory, {{"mode","fasttt-redis"}, {"redis-port","65536"}}, -EINVAL);
     for (const auto& bad : vector<pair<string,string>>{
            {"k","2"}, {"k","7"}, {"k","34"}, {"m","4"}, {"locality","3"},
            {"l","4"}, {"mapping","DD_"}, {"layers","[]"}}) {
-      load(directory, {{"mode","scaffold"}, bad}, -EINVAL);
+      load(directory, {{"mode","fasttt"}, bad}, -EINVAL);
     }
-    auto code = load(directory, {{"mode","scaffold"}});
-    check(code->get_data_chunk_count() == 8 && code->get_chunk_count() == 12 &&
-          code->get_coding_chunk_count() == 4, "incorrect 8+2+2 layout");
-    check(code->get_profile().at("mode") == "scaffold", "mode identity lost");
-    unsigned recovered = 0, rejected = 0;
-    for (unsigned size : {4096, 65536}) {
-      mt19937 rng(17 + size);
-      string bytes(8 * size, '\0');
-      for (char& byte : bytes) {
-        byte = static_cast<char>(rng() & 0xff);
-      }
-      bufferlist raw;
-      raw.append(bytes);
-      Chunks all;
-      check(code->encode(all_ids(), raw, &all) == 0 && all.size() == 12,
-            "encode did not produce twelve shards");
-      vector<string> original;
-      for (int id : all_ids()) {
-        original.push_back(all.at(id).to_str());
-        check(all.at(id).length() == size, "unexpected scaffold shard size");
-      }
-      for (int id = 0; id < 8; ++id) {
-        check(original[id] == bytes.substr(id * size, size), "data mapping changed");
-      }
-      for (int group = 0; group < 2; ++group) {
-        string parity(size, '\0');
-        for (int d = group * 4; d < group * 4 + 4; ++d) {
-          for (unsigned b = 0; b < size; ++b) {
-            parity[b] ^= original[d][b];
-          }
-        }
-        check(parity == original[10 + group], "local parity is not four-data XOR");
-      }
-      repair(code, all, {}, {2}, true, {2});
-      repair(code, all, {2}, {2}, true, {0,1,3,10});
-      repair(code, all, {2,11}, {2}, true, {0,1,3,10});
-      repair(code, all, {10}, {10}, true, {0,1,2,3});
-      repair(code, all, {0,1}, {0,1}, true, {2,3,4,5,6,7,8,9});
-      repair(code, all, {0,10}, {0,10}, true); // global, then local again
-      Chunks local_inputs, local_outputs;
-      for (int id : {0,1,3,10}) {
-        local_inputs[id] = all.at(id);
-      }
-      check(code->decode({2}, local_inputs, &local_outputs, 0) == 0,
-            "inherited decode failed for local repair");
-      check(local_outputs.size() == 5 && !local_outputs.count(4) &&
-            local_outputs.at(2).contents_equal(all.at(2)),
-            "local repair retained unfilled shards or discarded valid helpers");
-      const set<int> data_ids{0,1,2,3,4,5,6,7};
-      Ranges minimum;
-      set<int> available = all_ids();
-      available.erase(2);
-      check(code->minimum_to_decode(data_ids, available, &minimum) == 0,
-            "full-data recovery plan failed");
-      Chunks concat_inputs;
-      for (const auto& entry : minimum) {
-        concat_inputs[entry.first] = all.at(entry.first);
-      }
-      bufferlist concatenated;
-      check(code->decode_concat(concat_inputs, &concatenated) == 0 &&
-            concatenated.contents_equal(raw),
-            "inherited decode_concat did not reconstruct the logical input");
-      Chunks parity_only;
-      check(code->encode({8,9,10,11}, raw, &parity_only) == 0 &&
-            parity_only.size() == 4, "inherited encode did not filter outputs");
-      for (const auto& entry : parity_only) {
-        check(entry.second.contents_equal(all.at(entry.first)), "parity-only bytes differ");
-      }
-      for (unsigned mask = 1; mask < (1u << 12); ++mask) {
-        if (__builtin_popcount(mask) > 3) {
-          continue;
-        }
-        set<int> erased;
-        for (int id = 0; id < 12; ++id) {
-          if (mask & (1u << id)) {
-            erased.insert(id);
-          }
-        }
-        bool supported = !unsupported_triple(erased);
-        repair(code, all, erased, erased, supported);
-        supported ? ++recovered : ++rejected;
-      }
-      repair(code, all, {0,1,8,9}, {0,1}, false);
-      for (int id : all_ids()) {
-        check(all.at(id).to_str() == original[id], "decoder modified an input shard");
-      }
-      Chunks decoded;
-      check(code->decode({12}, all, &decoded, 0) == -EINVAL, "invalid ID accepted");
-      check(code->decode({}, {}, &decoded, 0) == 0 && decoded.empty(), "empty want failed");
-      Chunks malformed = all;
-      malformed.erase(2); // Exercise the kernel, rather than the already-read fast path.
-      bufferlist shorter;
-      shorter.substr_of(all.at(1), 0, size - 1);
-      malformed[1] = shorter;
-      check(code->decode({2}, malformed, &decoded, 0) == -EINVAL, "unequal lengths accepted");
-      Chunks unprepared;
-      check(code->encode_chunks(all_ids(), &unprepared) == -EINVAL,
-            "low-level encode accepted unprepared buffers");
-    }
-    check(recovered == 532 && rejected == 64, "unexpected scaffold recovery coverage");
-    cout << "PASS tsx_lrc scaffold: 4KiB/64KiB, 532 repairs + 64 expected planner rejections; "
-         << "four-helper local repair, global fallback, global-to-local repair, "
-         << "byte comparisons, valid-output pruning, inherited wrappers/decode_concat "
-         << "and kernel error paths" << endl;
     test_fasttt(directory);
     test_variable_layout(directory, "fasttt");
-    test_variable_layout(directory, "scaffold");
     return 0;
   } catch (const exception& error) {
     cerr << "FAIL tsx_lrc: " << error.what() << endl;
