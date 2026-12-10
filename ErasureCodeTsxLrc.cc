@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -26,9 +25,6 @@ constexpr size_t window_bytes = 16 * shift_bytes;
 
 using Polynomial = uint64_t;
 constexpr int max_data_chunks = (numeric_limits<Polynomial>::digits + 1) / 2;
-constexpr size_t max_shift_bytes = (max_data_chunks - 1) * shift_bytes;
-constexpr size_t max_feedback_bytes = 2 * max_shift_bytes;
-
 struct Layout {
   int k;
 
@@ -146,13 +142,6 @@ void xor_symbol(char* output, __m256i value)
   store_symbol(output, _mm256_xor_si256(load_symbol(output), value));
 }
 
-void xor_bytes(char* out, const char* in, size_t size)
-{
-  for (size_t i = 0; i < size; i += shift_bytes) {
-    xor_symbol(out + i, load_symbol(in + i));
-  }
-}
-
 char* prepare_global(Layout layout, int id, unsigned size, map<int, bufferlist>& work)
 {
   auto& output = work.at(id);
@@ -169,6 +158,17 @@ struct ShiftedInput {
   size_t offset;
 };
 
+__m256i sum_shifted_at(span<const ShiftedInput> inputs, size_t size, size_t offset)
+{
+  auto sum = _mm256_setzero_si256();
+  for (const auto& input : inputs) {
+    if (offset >= input.offset && offset - input.offset < size) {
+      sum = _mm256_xor_si256(sum, load_symbol(input.data + (offset - input.offset)));
+    }
+  }
+  return sum;
+}
+
 template<typename Store>
 void visit_shifted_sum(span<const ShiftedInput> inputs, size_t size,
                        size_t length, Store&& store)
@@ -179,13 +179,7 @@ void visit_shifted_sum(span<const ShiftedInput> inputs, size_t size,
   }
   const auto visit_edge = [&](size_t begin, size_t end) {
     for (size_t i = begin; i < end; i += shift_bytes) {
-      auto sum = _mm256_setzero_si256();
-      for (const auto& input : inputs) {
-        if (i >= input.offset && i - input.offset < size) {
-          sum = _mm256_xor_si256(sum, load_symbol(input.data + (i - input.offset)));
-        }
-      }
-      store(i, sum);
+      store(i, sum_shifted_at(inputs, size, i));
     }
   };
   visit_edge(0, interior_begin);
@@ -415,63 +409,6 @@ vector<int> choose_equations(Layout layout, const set<int>& known, const vector<
   return {};
 }
 
-Polynomial cofactor(const Matrix& matrix, unsigned count,
-                    unsigned skip_row, unsigned skip_col)
-{
-  Matrix minor{};
-  unsigned dest_row = 0;
-  for (unsigned row = 0; row < count; ++row) {
-    if (row == skip_row) {
-      continue;
-    }
-    unsigned dest_col = 0;
-    for (unsigned col = 0; col < count; ++col) {
-      if (col != skip_col) {
-        minor[dest_row][dest_col++] = matrix[row][col];
-      }
-    }
-    ++dest_row;
-  }
-  return determinant(minor, count - 1);
-}
-
-struct RecoveryColumn {
-  char* output;
-  array<Polynomial, 3> cofactors;
-  array<char*, 2> global_outputs;
-  array<char, max_feedback_bytes> tail;
-};
-
-bool zero_window(const char* input, size_t length)
-{
-  for (size_t i = 0; i < length; i += shift_bytes) {
-    const auto value = load_symbol(input + i);
-    if (!_mm256_testz_si256(value, value)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-void divide_output_window(RecoveryColumn& column, size_t begin, size_t end,
-                          size_t size, span<const size_t> feedback,
-                          size_t global_count)
-{
-  const auto globals = span(column.global_outputs.data(), global_count);
-  for (size_t offset = begin; offset < end; offset += shift_bytes) {
-    const auto value = load_symbol(column.output + offset);
-    for (char* parity : globals) {
-      xor_symbol(parity + offset, value);
-    }
-    for (const size_t distance : feedback) {
-      const size_t next = offset + distance;
-      char* destination = next < size ? column.output + next
-                                      : column.tail.data() + (next - size);
-      xor_symbol(destination, value);
-    }
-  }
-}
-
 struct ParityInput {
   const char* main;
   size_t main_size;
@@ -483,70 +420,17 @@ struct ParityInput {
     return offset < main_size ? main + offset : tail->str + (offset - main_size);
   }
 
-  void copy_window(char* output, size_t begin, size_t end) const
+  void copy_window(char* dest, size_t offset, size_t length) const
   {
-    const size_t main_end = min(end, main_size);
-    if (begin < main_end) {
-      memcpy(output, main + begin, main_end - begin);
+    const size_t main_bytes = offset < main_size ? min(length, main_size - offset) : 0;
+    if (main_bytes) {
+      memcpy(dest, main + offset, main_bytes);
     }
-    const size_t tail_begin = max(begin, main_size);
-    const size_t available_end = min(end, size());
-    if (tail_begin < available_end) {
-      memcpy(output + (tail_begin - begin), tail->str + (tail_begin - main_size),
-             available_end - tail_begin);
-    }
-    const size_t zero_begin = max(begin, available_end);
-    if (zero_begin < end) {
-      memset(output + (zero_begin - begin), 0, end - zero_begin);
+    if (main_bytes != length) {
+      memcpy(dest + main_bytes, symbol_at(offset + main_bytes), length - main_bytes);
     }
   }
 };
-
-struct ResidualWindow {
-  size_t history = 0;
-  size_t lookahead = 0;
-  array<char, max_feedback_bytes + window_bytes + max_shift_bytes> bytes;
-
-  char* current() { return bytes.data() + history; }
-};
-
-struct SubstitutionInput {
-  const char* data;
-  array<char*, 3> outputs;
-  unsigned residual_count = 0;
-  unsigned output_count = 0;
-};
-
-template<unsigned Count>
-void xor_shared(const char* input, const array<char*, 3>& outputs, size_t length)
-{
-  for (size_t i = 0; i < length; i += shift_bytes) {
-    const auto value = load_symbol(input + i);
-    for (unsigned dst = 0; dst < Count; ++dst) {
-      xor_symbol(outputs[dst] + i, value);
-    }
-  }
-}
-
-void substitute_known(const SubstitutionInput& input, size_t begin, size_t length)
-{
-  auto outputs = input.outputs;
-  for (unsigned g = input.residual_count; g < input.output_count; ++g) {
-    outputs[g] += begin;
-  }
-  const char* data = input.data + begin;
-  switch (input.output_count) {
-  case 1:
-    xor_bytes(outputs[0], data, length);
-    break;
-  case 2:
-    xor_shared<2>(data, outputs, length);
-    break;
-  case 3:
-    xor_shared<3>(data, outputs, length);
-    break;
-  }
-}
 
 bool recover_single(const ParityInput& parity, span<const ShiftedInput> inputs,
                     size_t size, size_t shift, char* output)
@@ -561,6 +445,368 @@ bool recover_single(const ParityInput& parity, span<const ShiftedInput> inputs,
     }
   });
   return consistent;
+}
+
+template<typename Solve>
+void solve_data_range(Layout layout, size_t size, Solve&& solve)
+{
+  // Within this interval all data accesses remain in bounds after any shift.
+  const size_t tail = layout.tail_size();
+  const size_t begin = min(size, tail);
+  const size_t end = size - min(tail, size - begin);
+  solve.template operator()<true>(0, begin);
+  solve.template operator()<false>(begin, end);
+  solve.template operator()<true>(end, size);
+}
+
+template<bool CheckEdges>
+void subtract_shifted_pair(const vector<pair<int, const char*>>& known_data,
+                           size_t t, size_t size, size_t first, size_t last,
+                           __m256i& forward, __m256i& reverse)
+{
+  for (const auto& [id, data] : known_data) {
+    const size_t shift = id * shift_bytes;
+    // The size check also excludes positions that wrapped below zero.
+    const size_t plus = t + first - shift;
+    const size_t minus = t + shift - last;
+    if (!CheckEdges || plus < size) {
+      forward = _mm256_xor_si256(forward, load_symbol(data + plus));
+    }
+    if (!CheckEdges || minus < size) {
+      reverse = _mm256_xor_si256(reverse, load_symbol(data + minus));
+    }
+  }
+}
+
+template<typename Check>
+bool visit_global_edges(Layout layout, int id, int pivot, size_t size,
+                        map<int, bufferlist>& work, Check&& check)
+{
+  array<ShiftedInput, max_data_chunks> data;
+  for (int j = 0; j < layout.k; ++j) {
+    data[j] = {work.at(j).c_str(), size_t(layout.parity_shift(id, j)) * shift_bytes};
+  }
+  const auto inputs = span(data.data(), layout.k);
+  const auto visit = [&](size_t start, size_t stop) {
+    for (size_t t = start; t < stop; t += shift_bytes) {
+      if (!check(t, sum_shifted_at(inputs, size, t))) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const size_t first = layout.parity_shift(id, pivot) * shift_bytes;
+  return visit(0, first) && visit(first + size, layout.shard_size(id, size));
+}
+
+bool check_global_edges(Layout layout, int id, int pivot, size_t size,
+                        map<int, bufferlist>& work, const ParityInput& parity)
+{
+  return visit_global_edges(layout, id, pivot, size, work, [&](size_t t, __m256i expected) {
+    const auto difference = _mm256_xor_si256(expected, load_symbol(parity.symbol_at(t)));
+    return _mm256_testz_si256(difference, difference);
+  });
+}
+
+template<bool RebuildGlobal>
+bool recover_same_group_pair(Layout layout, int input_id, int output_id,
+                             const ParityInput& parity, const char* local,
+                             const vector<pair<int, const char*>>& known_data,
+                             const vector<int>& missing, unsigned size,
+                             map<int, bufferlist>& work)
+{
+  int first = missing[0], second = missing[1];
+  if (layout.parity_shift(input_id, first) > layout.parity_shift(input_id, second)) {
+    swap(first, second);
+  }
+  const size_t pivot = layout.parity_shift(input_id, first) * shift_bytes;
+  const size_t distance = layout.parity_shift(input_id, second) * shift_bytes - pivot;
+  const size_t tail = layout.tail_size();
+  const size_t data_size = size;
+  char* a = work.at(first).c_str();
+  char* b = work.at(second).c_str();
+  char* rebuilt = RebuildGlobal ? prepare_global(layout, output_id, size, work) : nullptr;
+  const size_t rebuilt_a = RebuildGlobal ? layout.parity_shift(output_id, first) * shift_bytes : 0;
+  const size_t rebuilt_b = RebuildGlobal ? layout.parity_shift(output_id, second) * shift_bytes : 0;
+
+  struct Contribution {
+    const char* data;
+    ptrdiff_t to_a;
+    size_t a_begin;
+    size_t a_end;
+    size_t to_global;
+    bool in_group;
+  };
+  const int group = layout.group_of(first);
+  array<Contribution, max_data_chunks> inputs;
+  size_t input_count = 0;
+  for (const auto& [id, data] : known_data) {
+    const auto to_a = ptrdiff_t(layout.parity_shift(input_id, id) * shift_bytes) - ptrdiff_t(pivot);
+    const size_t a_begin = to_a < 0 ? min(data_size, size_t(-to_a)) : 0;
+    const size_t a_end = to_a > 0 ? data_size - min(data_size, size_t(to_a)) : data_size;
+    const size_t to_global = RebuildGlobal ? layout.parity_shift(output_id, id) * shift_bytes : 0;
+    inputs[input_count++] = {data, to_a, a_begin, a_end, to_global, layout.group_of(id) == group};
+  }
+
+  const auto substitute = [&]<bool InGroup>(const Contribution& input, size_t begin, size_t end) {
+    const size_t first_mapped = clamp(input.a_begin, begin, end);
+    const size_t last_mapped = clamp(input.a_end, first_mapped, end);
+    const auto apply = [&]<bool IntoA>(size_t start, size_t stop) {
+      if constexpr (IntoA || InGroup || RebuildGlobal) {
+        for (size_t t = start; t < stop; t += shift_bytes) {
+          const auto value = load_symbol(input.data + t);
+          if constexpr (IntoA) {
+            xor_symbol(a + (ptrdiff_t(t) + input.to_a), value);
+          }
+          if constexpr (InGroup) {
+            xor_symbol(b + t, value);
+          }
+          if constexpr (RebuildGlobal) {
+            xor_symbol(rebuilt + t + input.to_global, value);
+          }
+        }
+      }
+    };
+    apply.template operator()<false>(begin, first_mapped);
+    apply.template operator()<true>(first_mapped, last_mapped);
+    apply.template operator()<false>(last_mapped, end);
+  };
+
+  size_t copied_a = 0;
+  size_t cleared_global = 0;
+  size_t solved = 0;
+  for (size_t begin = 0; begin < data_size; begin += window_bytes) {
+    const size_t end = min(begin + window_bytes, data_size);
+    // Initialize the mapped parity through every position touched by this window.
+    const size_t copy_end = min(end + tail - pivot, data_size);
+    parity.copy_window(a + copied_a, pivot + copied_a, copy_end - copied_a);
+    copied_a = copy_end;
+    memcpy(b + begin, local + begin, end - begin);
+    if constexpr (RebuildGlobal) {
+      memset(rebuilt + cleared_global, 0, end + tail - cleared_global);
+      cleared_global = end + tail;
+    }
+
+    for (const auto& input : span(inputs.data(), input_count)) {
+      if (input.in_group) {
+        substitute.template operator()<true>(input, begin, end);
+      } else {
+        substitute.template operator()<false>(input, begin, end);
+      }
+    }
+
+    // Future known symbols can still reach end - pivot in A. Solve only complete
+    // windows until the final input window lets us flush all remaining symbols.
+    const size_t ready = end == data_size ? data_size :
+      (end > pivot ? (end - pivot) / window_bytes * window_bytes : 0);
+    for (size_t t = solved; t < ready; t += shift_bytes) {
+      // Earlier B symbols have already canceled their contributions to A[t].
+      const auto value_a = load_symbol(a + t);
+      const auto value_b = _mm256_xor_si256(load_symbol(b + t), value_a);
+      store_symbol(b + t, value_b);
+      // The feedback position is already initialized, even across a window edge.
+      if (t + distance < data_size) {
+        xor_symbol(a + t + distance, value_b);
+      }
+      if constexpr (RebuildGlobal) {
+        xor_symbol(rebuilt + t + rebuilt_a, value_a);
+        xor_symbol(rebuilt + t + rebuilt_b, value_b);
+      }
+    }
+    solved = ready;
+  }
+  return check_global_edges(layout, input_id, first, size, work, parity);
+}
+
+bool recover_single_and_global(Layout layout, int missing, int input_id, size_t size,
+                               const ParityInput& parity,
+                               const vector<pair<int, const char*>>& known_data,
+                               map<int, bufferlist>& work)
+{
+  const bool from_forward = input_id == layout.k;
+  const int output_id = from_forward ? layout.k + 1 : layout.k;
+  const size_t input_shift = layout.parity_shift(input_id, missing) * shift_bytes;
+  const size_t output_shift = layout.parity_shift(output_id, missing) * shift_bytes;
+  const size_t pivot = missing * shift_bytes;
+  char* data = work.at(missing).c_str();
+  char* output = prepare_global(layout, output_id, size, work);
+  solve_data_range(layout, size, [&]<bool CheckEdges>(size_t begin, size_t end) {
+    for (size_t t = begin; t < end; t += shift_bytes) {
+      auto forward = _mm256_setzero_si256();
+      auto reverse = _mm256_setzero_si256();
+      subtract_shifted_pair<CheckEdges>(known_data, t, size, pivot, pivot, forward, reverse);
+      const auto value = _mm256_xor_si256(load_symbol(parity.symbol_at(t + input_shift)),
+                                          from_forward ? forward : reverse);
+      store_symbol(data + t, value);
+      store_symbol(output + t + output_shift, _mm256_xor_si256(value, from_forward ? reverse : forward));
+    }
+  });
+  if (!check_global_edges(layout, input_id, missing, size, work, parity)) {
+    return false;
+  }
+  return visit_global_edges(layout, output_id, missing, size, work, [&](size_t t, __m256i value) {
+    store_symbol(output + t, value);
+    return true;
+  });
+}
+
+bool recover_pair_with_both_globals(Layout layout, const ParityInput& forward,
+                                    const ParityInput& reverse,
+                                    const vector<pair<int, const char*>>& known_data,
+                                    const vector<int>& missing, size_t size,
+                                    map<int, bufferlist>& work)
+{
+  const int first = missing.front(), last = missing.back();
+  const size_t first_shift = first * shift_bytes;
+  const size_t last_shift = layout.parity_shift(layout.k + 1, last) * shift_bytes;
+  const size_t distance = (last - first) * shift_bytes;
+  char* a = work.at(first).c_str();
+  char* c = work.at(last).c_str();
+
+  solve_data_range(layout, size, [&]<bool CheckEdges>(size_t begin, size_t end) {
+    for (size_t t = begin; t < end; t += shift_bytes) {
+      auto value_a = load_symbol(forward.symbol_at(t + first_shift));
+      auto value_c = load_symbol(reverse.symbol_at(t + last_shift));
+      subtract_shifted_pair<CheckEdges>(known_data, t, size, first_shift,
+                                       last * shift_bytes, value_a, value_c);
+      if (!CheckEdges || t >= distance) {
+        value_a = _mm256_xor_si256(value_a, load_symbol(c + (t - distance)));
+        value_c = _mm256_xor_si256(value_c, load_symbol(a + (t - distance)));
+      }
+      store_symbol(a + t, value_a);
+      store_symbol(c + t, value_c);
+    }
+  });
+  return check_global_edges(layout, layout.k, first, size, work, forward) &&
+         check_global_edges(layout, layout.k + 1, last, size, work, reverse);
+}
+
+bool recover_three_data(Layout layout, const ParityInput& forward, const char* local,
+                        const ParityInput& reverse,
+                        const vector<pair<int, const char*>>& known_data,
+                        const vector<int>& missing, size_t size,
+                        map<int, bufferlist>& work)
+{
+  // The sorted missing IDs map to G+, the middle shard's local check, and G-.
+  const int first = missing[0], middle = missing[1], last = missing[2];
+  const size_t plus_shift = layout.parity_shift(layout.k, first) * shift_bytes;
+  const size_t minus_shift = layout.parity_shift(layout.k + 1, last) * shift_bytes;
+  const size_t tail = layout.tail_size();
+  const size_t distance = (last - first) * shift_bytes;
+  const size_t middle_to_a = (middle - first) * shift_bytes;
+  const size_t middle_to_c = (last - middle) * shift_bytes;
+  char* a = work.at(first).c_str();
+  char* b = work.at(middle).c_str();
+  char* c = work.at(last).c_str();
+  const int group = layout.group_of(middle);
+  const bool local_has_first = layout.group_of(first) == group;
+  const bool local_has_last = layout.group_of(last) == group;
+
+  struct Contribution {
+    const char* data;
+    ptrdiff_t to_a;
+    ptrdiff_t to_c;
+    size_t inside_begin;
+    size_t inside_end;
+    bool in_group;
+  };
+  array<Contribution, max_data_chunks> inputs;
+  size_t input_count = 0;
+  for (const auto& [id, data] : known_data) {
+    const ptrdiff_t to_a = (id - first) * ptrdiff_t(shift_bytes);
+    const ptrdiff_t to_c = (last - id) * ptrdiff_t(shift_bytes);
+    const size_t inside_begin = min(size, size_t(max({ptrdiff_t{0}, -to_a, -to_c})));
+    const size_t inside_end = size - min(size, size_t(max({ptrdiff_t{0}, to_a, to_c})));
+    inputs[input_count++] = {data, to_a, to_c, inside_begin, inside_end,
+                             layout.group_of(id) == group};
+  }
+
+  const auto substitute = [&]<bool InGroup>(const Contribution& input, size_t begin, size_t end) {
+    const size_t inside_begin = clamp(input.inside_begin, begin, end);
+    const size_t inside_end = clamp(input.inside_end, inside_begin, end);
+    const auto apply = [&]<bool CheckEdges>(size_t start, size_t stop) {
+      for (size_t t = start; t < stop; t += shift_bytes) {
+        // Negative offsets become out of range when converted to size_t.
+        const size_t to_a = size_t(ptrdiff_t(t) + input.to_a);
+        const size_t to_c = size_t(ptrdiff_t(t) + input.to_c);
+        const auto value = load_symbol(input.data + t);
+        if (!CheckEdges || to_a < size) {
+          xor_symbol(a + to_a, value);
+        }
+        if constexpr (InGroup) {
+          xor_symbol(b + t, value);
+        }
+        if (!CheckEdges || to_c < size) {
+          xor_symbol(c + to_c, value);
+        }
+      }
+    };
+    apply.template operator()<true>(begin, inside_begin);
+    apply.template operator()<false>(inside_begin, inside_end);
+    apply.template operator()<true>(inside_end, end);
+  };
+
+  const auto eliminate = [&]<bool CheckEdges>(size_t begin, size_t end) {
+    for (size_t t = begin; t < end; t += shift_bytes) {
+      // Previous iterations have already removed the older terms from A and C.
+      const auto value_a = load_symbol(a + t);
+      const auto value_c = load_symbol(c + t);
+      auto value_b = load_symbol(b + t);
+      if (local_has_first) {
+        value_b = _mm256_xor_si256(value_b, value_a);
+      }
+      if (local_has_last) {
+        value_b = _mm256_xor_si256(value_b, value_c);
+      }
+      store_symbol(b + t, value_b);
+      if (!CheckEdges || t + distance < size) {
+        xor_symbol(a + t + distance, value_c);
+        xor_symbol(c + t + distance, value_a);
+      }
+      if (!CheckEdges || t + middle_to_a < size) {
+        xor_symbol(a + t + middle_to_a, value_b);
+      }
+      if (!CheckEdges || t + middle_to_c < size) {
+        xor_symbol(c + t + middle_to_c, value_b);
+      }
+    }
+  };
+
+  size_t copied_a = 0;
+  size_t copied_c = 0;
+  size_t solved = 0;
+  const size_t lookahead = max(plus_shift, minus_shift);
+  const size_t feedback_end = size - min(size, distance);
+  for (size_t begin = 0; begin < size; begin += window_bytes) {
+    const size_t end = min(begin + window_bytes, size);
+    // Copy far enough for this window's shifted substitution and feedback.
+    const size_t copy_a_end = min(end + tail - plus_shift, size);
+    const size_t copy_c_end = min(end + tail - minus_shift, size);
+    forward.copy_window(a + copied_a, plus_shift + copied_a, copy_a_end - copied_a);
+    memcpy(b + begin, local + begin, end - begin);
+    reverse.copy_window(c + copied_c, minus_shift + copied_c, copy_c_end - copied_c);
+    copied_a = copy_a_end;
+    copied_c = copy_c_end;
+
+    for (const auto& input : span(inputs.data(), input_count)) {
+      if (input.in_group) {
+        substitute.template operator()<true>(input, begin, end);
+      } else {
+        substitute.template operator()<false>(input, begin, end);
+      }
+    }
+
+    // A future input can reach back by either pivot shift. Finish only windows
+    // whose known contributions have all arrived, then flush at the shard end.
+    const size_t ready = end == size ? size :
+      (end > lookahead ? (end - lookahead) / window_bytes * window_bytes : 0);
+    const size_t interior_end = clamp(feedback_end, solved, ready);
+    eliminate.template operator()<false>(solved, interior_end);
+    eliminate.template operator()<true>(interior_end, ready);
+    solved = ready;
+  }
+  return check_global_edges(layout, layout.k, first, size, work, forward) &&
+         check_global_edges(layout, layout.k + 1, last, size, work, reverse);
 }
 
 int recover_fasttt(Layout layout, const vector<int>& equations, const set<int>& helpers,
@@ -586,14 +832,6 @@ int recover_fasttt(Layout layout, const vector<int>& equations, const set<int>& 
     }
     return 0;
   }
-  vector<pair<int, char*>> globals;
-  for (int id : targets) {
-    if (layout.is_global(id)) {
-      char* output = prepare_global(layout, id, size, work);
-      memset(output, 0, layout.shard_size(id, size));
-      globals.emplace_back(id, output);
-    }
-  }
   array<ParityInput, 3> parities;
   for (unsigned row = 0; row < count; ++row) {
     const int parity = equations[row];
@@ -614,13 +852,11 @@ int recover_fasttt(Layout layout, const vector<int>& equations, const set<int>& 
       known_data.emplace_back(id, work.at(id).c_str());
     }
   }
-  const auto map_outputs = [&globals, layout](int data, array<char*, 2>& outputs) {
-    for (unsigned g = 0; g < globals.size(); ++g) {
-      const auto [parity, output] = globals[g];
-      outputs[g] = output + layout.parity_shift(parity, data) * shift_bytes;
-    }
-  };
-  if (count == 1 && globals.empty()) {
+  if (count == 1 && targets.size() == 2 && layout.is_global(equations.front())) {
+    return recover_single_and_global(layout, missing.front(), equations.front(), size,
+                                     parities.front(), known_data, work) ? 0 : -EIO;
+  }
+  if (count == 1 && targets.size() == count) {
     const int shift = layout.parity_shift(equations.front(), missing.front());
     if (shift < 0) {
       return -EIO;
@@ -635,132 +871,26 @@ int recover_fasttt(Layout layout, const vector<int>& equations, const set<int>& 
     return recover_single(parities.front(), residual_inputs, size,
                           size_t(shift) * shift_bytes, work.at(missing.front()).c_str()) ? 0 : -EIO;
   }
-  const auto matrix = make_matrix(layout, equations, missing);
-  const auto divisor = determinant(matrix, count);
-  if (!divisor) {
-    return -EIO;
+  if (count == 2 && !layout.is_global(equations[0]) &&
+      layout.is_global(equations[1]) && layout.group_of(missing[0]) == layout.group_of(missing[1])) {
+    const int input_id = equations[1];
+    const int output_id = input_id == layout.k ? layout.k + 1 : layout.k;
+    if (targets.count(output_id)) {
+      return recover_same_group_pair<true>(layout, input_id, output_id, parities[1], parities[0].main,
+                                          known_data, missing, size, work) ? 0 : -EIO;
+    }
+    return recover_same_group_pair<false>(layout, input_id, output_id, parities[1], parities[0].main,
+                                         known_data, missing, size, work) ? 0 : -EIO;
   }
-  array<RecoveryColumn, 3> columns;
-  array<ResidualWindow, 3> residuals;
-  for (unsigned col = 0; col < count; ++col) {
-    auto& column = columns[col];
-    column.output = work.at(missing[col]).c_str();
-    for (unsigned row = 0; row < count; ++row) {
-      const auto terms = cofactor(matrix, count, row, col);
-      column.cofactors[row] = terms;
-      if (terms) {
-        const size_t history = (bit_width(terms) - 1) * shift_bytes;
-        residuals[row].history = max(residuals[row].history, history);
-      }
+  if (count >= 2 && equations[count - 2] == layout.k && equations.back() == layout.k + 1) {
+    if (count == 3) {
+      return recover_three_data(layout, parities[1], parities[0].main, parities[2],
+                                known_data, missing, size, work) ? 0 : -EIO;
     }
-    map_outputs(missing[col], column.global_outputs);
+    return recover_pair_with_both_globals(layout, parities[0], parities[1],
+                                         known_data, missing, size, work) ? 0 : -EIO;
   }
-  vector<SubstitutionInput> substitutions;
-  substitutions.reserve(known_data.size());
-  for (const auto& [id, data] : known_data) {
-    SubstitutionInput input{data, {}};
-    for (unsigned row = 0; row < count; ++row) {
-      const int shift = layout.parity_shift(equations[row], id);
-      if (shift >= 0) {
-        const size_t offset = size_t(shift) * shift_bytes;
-        auto& residual = residuals[row];
-        residual.lookahead = max(residual.lookahead, offset);
-        input.outputs[input.residual_count++] = residual.current() + offset;
-      }
-    }
-    input.output_count = input.residual_count;
-    for (const auto& [parity, output] : globals) {
-      input.outputs[input.output_count++] = output + layout.parity_shift(parity, id) * shift_bytes;
-    }
-    substitutions.push_back(input);
-  }
-  const auto lead_term = first_term(divisor);
-  const size_t lead = lead_term * shift_bytes;
-  vector<size_t> feedback;
-  for (auto terms = divisor & (divisor - 1); terms; terms &= terms - 1) {
-    feedback.push_back((first_term(terms) - lead_term) * shift_bytes);
-  }
-  const size_t carry = feedback.empty() ? 0 : feedback.back();
-  const size_t data_end = lead + size;
-  const size_t extent = size_t{size} + 2 * layout.tail_size();
-  for (unsigned col = 0; col < count; ++col) {
-    memset(columns[col].tail.data(), 0, extent - data_end);
-  }
-  for (unsigned row = 0; row < count; ++row) {
-    auto& residual = residuals[row];
-    fill_n(residual.bytes.data(), residual.history, 0);
-    parities[row].copy_window(residual.current(), 0, residual.lookahead);
-  }
-  array<char, window_bytes> prefix;
-  for (size_t begin = 0; begin < extent;) {
-    size_t end = min(begin + window_bytes, extent);
-    const bool in_data = begin >= lead && begin < data_end;
-    if (begin < lead) {
-      end = min(end, lead);
-    } else if (in_data) {
-      end = min(end, data_end);
-    }
-    const size_t length = end - begin;
-    for (unsigned row = 0; row < count; ++row) {
-      auto& residual = residuals[row];
-      parities[row].copy_window(residual.current() + residual.lookahead,
-                               begin + residual.lookahead, end + residual.lookahead);
-    }
-    if (begin < size) {
-      const size_t data_length = min(end, size_t{size}) - begin;
-      for (const auto& input : substitutions) {
-        substitute_known(input, begin, data_length);
-      }
-    }
-    for (unsigned col = 0; col < count; ++col) {
-      auto& column = columns[col];
-      char* window;
-      size_t previous = 0;
-      if (begin < lead) {
-        window = prefix.data();
-      } else if (in_data) {
-        const size_t offset = begin - lead;
-        window = column.output + offset;
-        previous = offset ? min(carry, length) : 0;
-        const size_t known_end = offset ? offset + carry : 0;
-        const size_t clear_begin = min(size_t{size}, max(end - lead, known_end));
-        const size_t clear_end = min(size_t{size}, end - lead + carry);
-        memset(column.output + clear_begin, 0, clear_end - clear_begin);
-      } else {
-        window = column.tail.data() + (begin - data_end);
-        previous = length;
-      }
-      bool initialized = previous == length;
-      for (unsigned row = 0; row < count; ++row) {
-        const auto& residual = residuals[row];
-        for (auto terms = column.cofactors[row]; terms; terms &= terms - 1) {
-          const auto offset = residual.history - first_term(terms) * shift_bytes;
-          const char* source = residual.bytes.data() + offset;
-          if (initialized) {
-            xor_bytes(window, source, length);
-          } else {
-            xor_bytes(window, source, previous);
-            memcpy(window + previous, source + previous, length - previous);
-            initialized = true;
-          }
-        }
-      }
-      if (in_data) {
-        divide_output_window(column, begin - lead, end - lead, size, feedback, globals.size());
-      } else if (!zero_window(window, length)) {
-        return -EIO;
-      }
-    }
-    for (unsigned row = 0; row < count; ++row) {
-      auto& residual = residuals[row];
-      const size_t keep = residual.history + residual.lookahead;
-      if (keep) {
-        memmove(residual.bytes.data(), residual.bytes.data() + length, keep);
-      }
-    }
-    begin = end;
-  }
-  return 0;
+  return -EIO;
 }
 
 bool contains(const set<int>& available, const set<int>& want)

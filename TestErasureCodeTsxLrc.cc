@@ -213,6 +213,19 @@ static void test_fasttt(const string& directory)
     check(code->decode({0,1}, selected, &decoded, 0) == -EIO && decoded.empty(),
           "FastTT accepted inconsistent shift equations");
 
+    Chunks pair_inputs = all;
+    pair_inputs.erase(1);
+    pair_inputs.erase(3);
+    bad = original[8];
+    bad.front() ^= 1;
+    pair_inputs[8].clear();
+    pair_inputs[8].append(bad);
+    check(code->decode({1,3}, pair_inputs, &decoded, 0) == -EIO && decoded.empty(),
+          "FastTT local-and-global path accepted an inconsistent global prefix");
+    pair_inputs.erase(10);
+    check(code->decode({1,3}, pair_inputs, &decoded, 0) == -EIO && decoded.empty(),
+          "FastTT two-global path accepted an inconsistent global prefix");
+
     // With no local equation and only G+ available, the single-equation
     // path must reject a nonzero symbol outside the missing shard's span.
     selected[1] = all.at(1);
@@ -229,6 +242,8 @@ static void test_fasttt(const string& directory)
     selected[8].append(bad);
     check(code->decode({7}, selected, &decoded, 0) == -EIO && decoded.empty(),
           "FastTT single-equation path accepted an inconsistent prefix");
+    check(code->decode({7,9}, selected, &decoded, 0) == -EIO && decoded.empty(),
+          "FastTT path rebuilding a global shard accepted an inconsistent prefix");
     for (int id : all_ids()) {
       check(all.at(id).to_str() == original[id], "FastTT decoder modified an input shard");
     }
@@ -312,8 +327,27 @@ static void test_fasttt_redis(const string& directory, const string& port)
   store_value(key, "short");
   check(code->decode({0,1}, selected, &decoded, 0) == -EIO && decoded.empty(),
         "short tail did not fail joint repair");
+  auto corrupt_tail = saved;
+  corrupt_tail.back() ^= 1;
+  store_value(key, corrupt_tail);
+  check(code->decode({0,1}, selected, &decoded, 0) == -EIO && decoded.empty(),
+        "same-length inconsistent tail did not fail joint repair");
   store_value(key, saved);
   repair(code, packed, {0,1}, {0,1}, true, helpers);
+  for (int id : {8,9}) {
+    const auto rebuilt_key = key_for(id, packed.at(id).to_str());
+    Reply deleted(static_cast<redisReply*>(redisCommand(redis.get(), "DEL %b",
+                       rebuilt_key.data(), rebuilt_key.size())), freeReplyObject);
+    check(deleted && deleted->type == REDIS_REPLY_INTEGER && deleted->integer == 1,
+          "could not erase a tail before joint data and parity repair");
+    repair(code, packed, {0,1,id}, {0,1,id}, true);
+    Reply rebuilt(static_cast<redisReply*>(redisCommand(redis.get(), "GET %b",
+                       rebuilt_key.data(), rebuilt_key.size())), freeReplyObject);
+    const auto expected = inline_shards.at(id).to_str().substr(size);
+    check(rebuilt && rebuilt->type == REDIS_REPLY_STRING &&
+          string_view(rebuilt->str, rebuilt->len) == expected,
+          "joint data and parity repair did not restore the exact Redis tail");
+  }
   cout << "PASS tsx_lrc fasttt-redis: equal shard sizes, binary keys, exact Redis tails, "
        << "missing/short tails, local repair and metadata regeneration" << endl;
 }
@@ -330,7 +364,7 @@ static void test_variable_layout(const string& directory, const string& mode, co
       check(code->get_data_chunk_count() == unsigned(k) &&
             code->get_chunk_count() == unsigned(k + 4) &&
             code->get_profile().at("locality") == to_string(k / 2), "wrong layout");
-      const unsigned size = 17 * 32;
+      const unsigned size = (k >= 18 ? 65 : 17) * 32;
       string bytes(k * size, '\0');
       mt19937 rng(k);
       for (char& byte : bytes) {
@@ -358,8 +392,15 @@ static void test_variable_layout(const string& directory, const string& mode, co
       helpers.insert(k);
       helpers.insert(k + 2);
       repair(code, encoded, {0,1}, {0,1}, true, helpers);
+      repair(code, encoded, {k-2,k-1}, {k-2,k-1}, true);
+      // Exclude G+ from the inputs while requesting only the two data shards.
+      repair(code, encoded, {k/2,k-1,k}, {k/2,k-1}, true);
+      repair(code, encoded, {0,1,k+2}, {0,1,k+2}, true);
+      repair(code, encoded, {0,k/2,k-1,k+2}, {0,k/2,k-1,k+2}, true);
+      repair(code, encoded, {0,k,k+2}, {0,k,k+2}, true);
       repair(code, encoded, {k-1}, {k-1}, true);
       repair(code, encoded, {k-2,k-1,k}, {k-2,k-1,k}, true);
+      repair(code, encoded, {k-2,k-1,k+1}, {k-2,k-1,k+1}, true);
       if (k >= 6) {
         repair(code, encoded, {k-3,k-2,k-1}, {k-3,k-2,k-1}, true);
       }
