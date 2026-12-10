@@ -54,6 +54,8 @@ Redis 只模拟移位尾部的写入和读取。同键写入会覆盖旧值。�
 
 公开encode/decode调用的输出map初始为空；进入_chunks前空间已准备好。chunks与decoded是不同map，已读片通常共享底层字节，对齐重建可能产生复制。计算函数返回0／负错误码，实际结果写进bufferlist。
 
+实验中，幸存片来自同一次编码。解码按选中的方程恢复目标，结果由 benchmark 的 `--verify` 逐字节比对。需要重建全局校验时，输出包含完整的首尾移位符号。
+
 ## 3. Layer 描述修复用的片号
 
 `Layer` 的成员表借鉴 Ceph 自带 LRC。本插件以原始数据分局部组，`layers_init()` 只写入 `data` 和 `coding` 两张物理片号表。编码由 `write_parities<true>` 一趟生成四份校验，修复规划使用层成员表决定输入和目标。

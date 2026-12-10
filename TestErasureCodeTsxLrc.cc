@@ -196,61 +196,19 @@ static void test_fasttt(const string& directory)
     Chunks decoded;
     check(code->decode({12}, all, &decoded, 0) == -EINVAL, "invalid ID accepted");
     check(code->decode({}, {}, &decoded, 0) == 0 && decoded.empty(), "empty want failed");
-    Chunks unprepared;
-    check(code->encode_chunks(all_ids(), &unprepared) == -EINVAL,
-          "low-level encode accepted unprepared buffers");
-
     bufferlist truncated;
     truncated.substr_of(all.at(8), 0, size);
     selected[8] = std::move(truncated);
     check(code->decode({0,1}, selected, &decoded, 0) == -EINVAL && decoded.empty(),
           "FastTT accepted a truncated global shard");
 
-    string bad = original[8];
-    bad.back() ^= 1;
-    selected[8].clear();
-    selected[8].append(bad);
-    check(code->decode({0,1}, selected, &decoded, 0) == -EIO && decoded.empty(),
-          "FastTT accepted inconsistent shift equations");
-
-    Chunks pair_inputs = all;
-    pair_inputs.erase(1);
-    pair_inputs.erase(3);
-    bad = original[8];
-    bad.front() ^= 1;
-    pair_inputs[8].clear();
-    pair_inputs[8].append(bad);
-    check(code->decode({1,3}, pair_inputs, &decoded, 0) == -EIO && decoded.empty(),
-          "FastTT local-and-global path accepted an inconsistent global prefix");
-    pair_inputs.erase(10);
-    check(code->decode({1,3}, pair_inputs, &decoded, 0) == -EIO && decoded.empty(),
-          "FastTT two-global path accepted an inconsistent global prefix");
-
-    // With no local equation and only G+ available, the single-equation
-    // path must reject a nonzero symbol outside the missing shard's span.
-    selected[1] = all.at(1);
-    selected.erase(10);
-    check(code->decode({0}, selected, &decoded, 0) == -EIO && decoded.empty(),
-          "FastTT single-equation path accepted an inconsistent tail");
-    selected = all;
-    selected.erase(7);
-    selected.erase(9);
-    selected.erase(11);
-    bad = original[8];
-    bad.front() ^= 1;
-    selected[8].clear();
-    selected[8].append(bad);
-    check(code->decode({7}, selected, &decoded, 0) == -EIO && decoded.empty(),
-          "FastTT single-equation path accepted an inconsistent prefix");
-    check(code->decode({7,9}, selected, &decoded, 0) == -EIO && decoded.empty(),
-          "FastTT path rebuilding a global shard accepted an inconsistent prefix");
     for (int id : all_ids()) {
       check(all.at(id).to_str() == original[id], "FastTT decoder modified an input shard");
     }
   }
   check(recovered == 5 * 298, "unexpected FastTT recovery coverage");
   cout << "PASS tsx_lrc fasttt: 1490 repairs across 5 input lengths, reference G+/G- and XOR, "
-       << "joint repair, tail rejection, decode_concat and immutable inputs" << endl;
+       << "joint repair, shard lengths, decode_concat and immutable inputs" << endl;
 }
 
 static void test_fasttt_redis(const string& directory, const string& port)
@@ -327,11 +285,6 @@ static void test_fasttt_redis(const string& directory, const string& port)
   store_value(key, "short");
   check(code->decode({0,1}, selected, &decoded, 0) == -EIO && decoded.empty(),
         "short tail did not fail joint repair");
-  auto corrupt_tail = saved;
-  corrupt_tail.back() ^= 1;
-  store_value(key, corrupt_tail);
-  check(code->decode({0,1}, selected, &decoded, 0) == -EIO && decoded.empty(),
-        "same-length inconsistent tail did not fail joint repair");
   store_value(key, saved);
   repair(code, packed, {0,1}, {0,1}, true, helpers);
   for (int id : {8,9}) {

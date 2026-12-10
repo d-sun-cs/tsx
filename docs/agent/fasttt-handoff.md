@@ -1,6 +1,6 @@
 # FastTT / TSX 开发交接
 
-修订 **r67**，2026-12-10，Asia/Shanghai。本文件用于新agent准确继续开发，保存当前状态及必要依据；人读实现说明在 `docs/fasttt-lrc-design.md`。不需要旧聊天才能理解下面的目标、约束和下一步。
+修订 **r68**，2026-12-10，Asia/Shanghai。本文件用于新agent准确继续开发，保存当前状态及必要依据；人读实现说明在 `docs/fasttt-lrc-design.md`。不需要旧聊天才能理解下面的目标、约束和下一步。
 
 ## 0. 当前快照
 
@@ -8,13 +8,13 @@
 | --- | --- |
 | 毕业论文主线 | 第一部分是 FastTT 本体，第二部分优先评估 M1 的双组四缺片流式修复，M2 多线程保留为备选。见第1、5节 |
 | Ceph基线 | 官方 `v18.2.7@6b0e988052ec84cf2d4a54ff9bbbc5e720b621ad`，detached。五处接入修改由TSX根单补丁重建 |
-| TSX仓库 | `d-sun-cs/tsx`，`research/ceph-v18.2.7`，嵌在 `src/erasure-code/tsx` 的独立Git仓库。origin为 `git@github.com:d-sun-cs/tsx.git`。本快照记录 r64 至 r67 的解码、测试与文档变更，可用 `git log -1 -- docs/agent/fasttt-handoff.md` 定位对应提交 |
+| TSX仓库 | `d-sun-cs/tsx`，`research/ceph-v18.2.7`，嵌在 `src/erasure-code/tsx` 的独立Git仓库。origin为 `git@github.com:d-sun-cs/tsx.git`。r67 对应 `a839ce9`。r68 的实验路径精简和 CodeTour 更新随本快照提交，可用 `git log -1 -- docs/agent/fasttt-handoff.md` 定位 |
 | 历史复现基线 | 已核对远端 `3c6be659a14a48cb87247b028c1ef87800b33c95`，包含r50分窗原地解码、r51复用加载和首写优化。r52为本机发布后复测记录。上一发布基线 `bb11837af1547de13cd8124e530b7d918e0071cf` 包含融合编码、可变偶数k和原始符号Redis键，r49测该产物。`19bd227` 保留旧摘要格式 |
 | M1 | `tsx_lrc` 独立实现G+/G−和组内XOR。两种模式仅区分尾部存放位置，`fasttt` 片内保留，`fasttt-redis` 输出k+4片等长分片并将尾部存Redis。一份 L 和一份 G 修双缺片、G+、L、G− 修三缺片，均沿用普通 FastTT 的分窗映射和 zigzag。双数据缺片同时需要新 G 时，在同次代入和消元中累加。旧 `scaffold` profile 已移除 |
 | M2 | `bda0421` 包含已构建和内存验证的 `tsx_mt` 原型，固定8+3。同一插件实例共享线程预算。当前支持编码、P0可用的单数据片恢复及校验重建 |
 | 论文实验口径 | 每块2MiB（2048KiB），FastTT编码symbol固定256位（32B）。Ceph性能实验的普通FastTT与FastTT-LRC均采用Redis尾部模式 |
-| 验证 | r67 已构建及安装。内存 benchmark 两模式各通过 303 次逐字节修复。各检查 793 个擦除组合，687 个修复通过、106 个预期拒绝，选片与 r66 一致。两组各缺两片的 36 种理论可解，当前均拒绝。见第6节 |
-| 系统边界 | FastTT-LRC的FastTT模式和 `tsx_mt` 均限内存工具。Redis模式等长布局已验证，集群侧的元数据生命周期和恢复尚待验证 |
+| 验证 | r68 已构建及安装。两模式各通过 303 次内存 benchmark 逐字节修复，各检查 793 个擦除组合，687 个修复通过、106 个预期拒绝，选片与 r67 一致。两组各缺两片的 36 种理论可解，当前均拒绝。见第6节 |
+| 实验边界 | FastTT-LRC 的两种模式和 `tsx_mt` 均在单机内存工具中实验。Redis 模式使用等长片与外置移位尾部 |
 
 ## 1. 毕业论文目标与开发计划
 
@@ -27,7 +27,7 @@
 
    - `threads`（默认4，范围1..64）是**同一插件实例**的计算线程上限，包含调用线程。调用线程先取一个许可，再尝试取空闲许可组成OpenMP团队，完成后归还。计算区外的Ceph准备、Redis与等待线程不计入上限。备选研究问题是用活跃请求数分配同一线程预算，比较现有策略与新策略在相同核数下的吞吐和 P95 延迟。
    - 先按输出归约验证正确性，各校验分别读取输入。下一步用原非LRC单线程、`tsx_mt` 一线程及多线程分测内核改写与扩展性，并考虑恢复NMA跨校验复用。多数据擦除或数据缺失且P0不可用时返回EOPNOTSUPP，双擦除分段后置。
-5. **M3系统验证。** 先明确Redis持久化、缺键后的选片重试、跨对象共享键的回收与写入顺序，再验证Ceph正常写读、降级读、持久重建和重启。此阶段当前后置。
+5. **论文实验范围。** 使用单机内存工具验证字节正确性、可恢复的擦除组合、选片和性能。运行时采用同次编码生成的幸存片，正确性由测试逐字节比对。实验代码保留求解、访存和 Redis I/O 所需的条件。
 
 普通FastTT与论文第III节的代码对应如下。AVX2的32B向量运算是这四项的实现基础。LRC目标显式启用 `-mavx2`，使用非对齐 load/store 兼容Redis重组和临时缓冲。
 
@@ -162,7 +162,7 @@ done
 
 两种模式都使用 `plugin=tsx_lrc m=2` 并显式设置mode。支持偶数k=4..32，默认8，`locality=k/2`（可省略）。`Layout` 推导D、G±、L0/L1的编号。`Layer` 只保留 `data` 和 `coding` 的物理片号，借鉴官方LRC的成员表和局部优先。编码直接调FastTT融合内核，局部恢复按 `step.helpers` 读片。旧 `scaffold`、子插件工厂和层内编号映射已移除。
 
-两种模式继承Ceph18的 `encode/decode/decode_concat`。低层 `encode_chunks` 接收基类准备的全部数据和校验缓冲。成功时公开encode按want筛结果。基类用补丁传播低层错误，失败时清空结果。解码 `chunks` 的key才代表有效输入，`decoded` 的已分配缺片只是工作槽。成功后保留已读片和已恢复片，失败清空输出。已读payload可能共享，计算只写恢复目标。公开decode在目标全部存在时直接返回。
+两种模式继承Ceph18的 `encode/decode/decode_concat`。低层 `encode_chunks` 和 `decode_chunks` 直接使用基类准备的工作槽。成功时公开encode按want筛结果。基类用补丁传播低层错误，失败时清空结果。解码 `chunks` 的key才代表有效输入，`decoded` 的已分配缺片只是工作槽。成功后保留已读片和已恢复片，失败清空输出。已读payload可能共享，计算只写恢复目标。公开decode在目标全部存在时直接返回。
 
 读前 `minimum_to_decode` 只交所需输入集合给ECBackend。读后按实际chunks重新规划。局部D2选{0,1,3,10}，每片4KiB时输入16KiB。基类仍分配其余槽位，不能从少读推出内存峰值减半。全条带数据读取还需D4～D7。普通前台开启fast_read时可能扩大实际读取集合。
 
@@ -186,11 +186,11 @@ G-[t] = XOR(j=0..k-1) D_j[t-(k-1-j)]
 - `RebuildGlobal` 由修复步骤是否要求另一份 G 决定。启用时还要初始化待写的新 G，在代入已知数据和每次消元后按移位累加同一批符号，外层统一保存尾部。纯双缺片复用同一内核的复制、代入和消元。
 - 三缺片选中 G+、L、G− 时走 `recover_three_data`。从小到大将 G+、中间片所属组的 L、G− 按窗复制到 A、B、C 三个缺片地址。D0、D1、D2 同缺时，一次读取 D3[t] 就更新 A[t+3]、B[t]、C[t−1] 的片内位置。收齐两边的移位贡献后，从 A、C 取当前符号，消去 B 的局部式，再按移位差前推到 A、C 的后续位置。只选两份 G 修两片时走 `recover_pair_with_both_globals`。
 
-幸存 L/G 及 Redis 回复只读。L、G 联合消元的 R、S 暂存在缺片槽，同一地址随后存最终符号。超出所求数据覆盖范围的少量首尾符号用恢复数据重新代入校验，异常返回 EIO。非法片长返回 EINVAL，四擦除反例 {0,1,8,9} 只剩一条局部方程。选读集合未承诺全局最小。
+幸存 L/G 及 Redis 回复只读。联合消元在缺片槽内更新残差并得到最终符号。r68 删除了对幸存 G 首尾的附加一致性诊断，单缺片只求目标数据覆盖的区间。重建新 G 时仍写全首尾。调试若需要这项诊断，可查 `a839ce9` 中的 `check_global_edges`。输入片长异常返回 EINVAL，四擦除反例 {0,1,8,9} 只剩一条局部方程。
 
 `ParityInput` 读主片和 Redis 回复，窗口复制直达输出槽。`prepare_global` 为重建的 G 分配含尾部的连续地址，`splice` 通过引用裁剪主片。
 
-`RedisTails` 每次调用按需建立连接，默认 `127.0.0.1:6379`（profile `redis-port` 可调）。编码用MSET写两份尾部后，通过bufferlist引用保留同一缓冲的主片。联合恢复只GET所选G，主片只读，尾部直接读取该Redis回复持有的字节。解码按符号偏移直接访问这两个区域。重建G后写回尾部。局部修复没有Redis操作。选中键缺失返ENOENT，长度、连接或Redis回复异常返EIO，暂不重选。实验键无自动过期和回收。两种FastTT模式仅接受 `CODE_ENVIRONMENT_UTILITY` 和 `CODE_ENVIRONMENT_UTILITY_NODOUT`，系统验证按第1节推进。
+`RedisTails` 每次调用按需建立连接，默认 `127.0.0.1:6379`（profile `redis-port` 可调）。编码用MSET写两份尾部后，通过bufferlist引用保留同一缓冲的主片。联合恢复只GET所选G，主片只读，尾部直接读取该Redis回复持有的字节。解码按符号偏移直接访问这两个区域。重建G后写回尾部。局部修复没有Redis操作。选中键缺失返ENOENT，长度、连接或Redis回复异常返EIO，暂不重选。实验键无自动过期和回收。两种FastTT模式仅接受 `CODE_ENVIRONMENT_UTILITY` 和 `CODE_ENVIRONMENT_UTILITY_NODOUT`，实验范围见第1节。
 
 **论文第二部分候选 · 双组各缺两片的流式联合修复。** 局部 XOR 可以进入联合方程，Azure 的有限域 LRC 也明确使用四个局部／全局方程处理两组各坏两片。Ceph v18.2.7 的官方插件按层单独调用子码，属于不同的解码实现。普通 FastTT 已用 P0 和 G+ 逐符号回代，r66 的同组双缺片在 LRC 上沿用这一分窗原地消元顺序。自移位异或用于下述四缺片方程推导。 [Azure LRC §2.2.1](https://www.usenix.org/system/files/conference/atc12/atc12-final181_0.pdf#page=3)
 
@@ -200,6 +200,8 @@ G-[t] = XOR(j=0..k-1) D_j[t-(k-1-j)]
 - **码转换备选。** P0=L0 XOR L1 且两布局的 G± 公式一致，8+3 到 8+2+2 可由 P0 加 4 个数据片求出两份 L，逆向可由两份 L 得到 P0。Redis 尾部需要按目标格式迁移键值。该方向有较近先例，单做拆分合并优先级较低。 [HACFS](https://www.usenix.org/system/files/conference/fast15/fast15-paper-xia.pdf#page=9) · [Shift-XOR Convertible LRC，ISIT 2025](https://2025.ieee-isit.org/media/document/isit-2025final-programpdf#page=49)
 
 ## 6. 验证结果与版本边界
+
+r68 精简运行时检查，并使用 r67 产物对照。两种尾部模式各 793 种擦除的选片和结果一致，各 687 种逐字节通过、106 种预期 EIO。根脚本两模式各通过 303 次，Redis 的 k=6/10 通过 175/469 种，两模式 Memcheck 零错误。已安装到默认容器插件目录并通过 `check_lrc.sh` 和 2 MiB Redis benchmark 复测。日志在 `local_workspace/ec-tests/fasttt-lrc-lean-checks-20261210-YbYPzEkl/`，看 `verify.log` 和 `installed.log`。
 
 r67 对照 r66，默认8+2+2、2 MiB/片、32 B符号、Xeon 8358 CPU 0 单线程，独立 Redis 绑 CPU 2。随机数据验字节，常量输入交替计时，四轮各 350 次。八种同组三缺片的 Redis 中位耗时下降 5.8%～9.1%，D0+D1+D2 为 1.219→1.108 ms。片内参考模式下降 8.2%～9.5%。Redis 的 D0+D1 对照为 0.881→0.880 ms。D0+D1+D2 代入阶段的幸存数据加载由约 22 MiB 减为 10 MiB，输出槽增加读改写。对片内参考的一例做 Cachegrind 模拟，数据显示总数据访问次数下降约 22%，一级数据缓存未命中数基本持平。命令、产物和数据在 `local_workspace/ec-tests/fasttt-lrc-triple-map-20261210-A9xmlK4u/`，查看 `medians.csv`、`cache-comparison.csv`。
 

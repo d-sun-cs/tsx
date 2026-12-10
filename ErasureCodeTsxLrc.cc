@@ -171,21 +171,22 @@ __m256i sum_shifted_at(span<const ShiftedInput> inputs, size_t size, size_t offs
 
 template<typename Store>
 void visit_shifted_sum(span<const ShiftedInput> inputs, size_t size,
-                       size_t length, Store&& store)
+                       size_t begin, size_t end, Store&& store)
 {
-  size_t interior_begin = 0;
+  size_t interior_begin = begin;
   for (const auto& input : inputs) {
     interior_begin = max(interior_begin, input.offset);
   }
-  const auto visit_edge = [&](size_t begin, size_t end) {
-    for (size_t i = begin; i < end; i += shift_bytes) {
+  const auto visit_edge = [&](size_t start, size_t stop) {
+    for (size_t i = start; i < stop; i += shift_bytes) {
       store(i, sum_shifted_at(inputs, size, i));
     }
   };
-  visit_edge(0, interior_begin);
+  visit_edge(begin, min(interior_begin, end));
+  const size_t interior_end = min(size, end);
   size_t i = interior_begin;
   constexpr unsigned unroll = 4;
-  for (; i + unroll * shift_bytes <= size; i += unroll * shift_bytes) {
+  for (; i + unroll * shift_bytes <= interior_end; i += unroll * shift_bytes) {
     __m256i sums[unroll]{};
     for (const auto& input : inputs) {
       const char* source = input.data + (i - input.offset);
@@ -199,14 +200,14 @@ void visit_shifted_sum(span<const ShiftedInput> inputs, size_t size,
       store(i + s * shift_bytes, sums[s]);
     }
   }
-  for (; i < size; i += shift_bytes) {
+  for (; i < interior_end; i += shift_bytes) {
     auto sum = _mm256_setzero_si256();
     for (const auto& input : inputs) {
       sum = _mm256_xor_si256(sum, load_symbol(input.data + (i - input.offset)));
     }
     store(i, sum);
   }
-  visit_edge(max(interior_begin, size), length);
+  visit_edge(i, end);
 }
 
 void write_local(int target, const set<int>& helpers, unsigned size,
@@ -219,7 +220,7 @@ void write_local(int target, const set<int>& helpers, unsigned size,
     inputs[index++] = {work.at(id).c_str(), 0};
   }
   if (index != 4) {
-    visit_shifted_sum(span(inputs.data(), index), size, size,
+    visit_shifted_sum(span(inputs.data(), index), size, 0, size,
                       [output](size_t i, __m256i value) { store_symbol(output + i, value); });
     return;
   }
@@ -238,7 +239,7 @@ void write_global(Layout layout, int id, unsigned size, map<int, bufferlist>& wo
   for (int data = 0; data < layout.k; ++data) {
     inputs[data] = {work.at(data).c_str(), size_t(layout.parity_shift(id, data)) * shift_bytes};
   }
-  visit_shifted_sum(span(inputs.data(), layout.k), size, layout.shard_size(id, size),
+  visit_shifted_sum(span(inputs.data(), layout.k), size, 0, layout.shard_size(id, size),
                     [output](size_t i, __m256i value) { store_symbol(output + i, value); });
 }
 
@@ -414,7 +415,6 @@ struct ParityInput {
   size_t main_size;
   RedisReply tail{nullptr, freeReplyObject};
 
-  size_t size() const { return main_size + (tail ? tail->len : 0); }
   const char* symbol_at(size_t offset) const
   {
     return offset < main_size ? main + offset : tail->str + (offset - main_size);
@@ -432,19 +432,13 @@ struct ParityInput {
   }
 };
 
-bool recover_single(const ParityInput& parity, span<const ShiftedInput> inputs,
+void recover_single(const ParityInput& parity, span<const ShiftedInput> inputs,
                     size_t size, size_t shift, char* output)
 {
-  bool consistent = true;
-  visit_shifted_sum(inputs, size, parity.size(), [&](size_t i, __m256i known) {
+  visit_shifted_sum(inputs, size, shift, shift + size, [&](size_t i, __m256i known) {
     const auto value = _mm256_xor_si256(load_symbol(parity.symbol_at(i)), known);
-    if (i < shift || i >= shift + size) {
-      consistent &= _mm256_testz_si256(value, value);
-    } else {
-      store_symbol(output + (i - shift), value);
-    }
+    store_symbol(output + (i - shift), value);
   });
-  return consistent;
 }
 
 template<typename Solve>
@@ -478,9 +472,8 @@ void subtract_shifted_pair(const vector<pair<int, const char*>>& known_data,
   }
 }
 
-template<typename Check>
-bool visit_global_edges(Layout layout, int id, int pivot, size_t size,
-                        map<int, bufferlist>& work, Check&& check)
+void write_global_edges(Layout layout, int id, int pivot, size_t size,
+                        map<int, bufferlist>& work, char* output)
 {
   array<ShiftedInput, max_data_chunks> data;
   for (int j = 0; j < layout.k; ++j) {
@@ -489,27 +482,16 @@ bool visit_global_edges(Layout layout, int id, int pivot, size_t size,
   const auto inputs = span(data.data(), layout.k);
   const auto visit = [&](size_t start, size_t stop) {
     for (size_t t = start; t < stop; t += shift_bytes) {
-      if (!check(t, sum_shifted_at(inputs, size, t))) {
-        return false;
-      }
+      store_symbol(output + t, sum_shifted_at(inputs, size, t));
     }
-    return true;
   };
   const size_t first = layout.parity_shift(id, pivot) * shift_bytes;
-  return visit(0, first) && visit(first + size, layout.shard_size(id, size));
-}
-
-bool check_global_edges(Layout layout, int id, int pivot, size_t size,
-                        map<int, bufferlist>& work, const ParityInput& parity)
-{
-  return visit_global_edges(layout, id, pivot, size, work, [&](size_t t, __m256i expected) {
-    const auto difference = _mm256_xor_si256(expected, load_symbol(parity.symbol_at(t)));
-    return _mm256_testz_si256(difference, difference);
-  });
+  visit(0, first);
+  visit(first + size, layout.shard_size(id, size));
 }
 
 template<bool RebuildGlobal>
-bool recover_same_group_pair(Layout layout, int input_id, int output_id,
+void recover_same_group_pair(Layout layout, int input_id, int output_id,
                              const ParityInput& parity, const char* local,
                              const vector<pair<int, const char*>>& known_data,
                              const vector<int>& missing, unsigned size,
@@ -615,10 +597,9 @@ bool recover_same_group_pair(Layout layout, int input_id, int output_id,
     }
     solved = ready;
   }
-  return check_global_edges(layout, input_id, first, size, work, parity);
 }
 
-bool recover_single_and_global(Layout layout, int missing, int input_id, size_t size,
+void recover_single_and_global(Layout layout, int missing, int input_id, size_t size,
                                const ParityInput& parity,
                                const vector<pair<int, const char*>>& known_data,
                                map<int, bufferlist>& work)
@@ -641,16 +622,10 @@ bool recover_single_and_global(Layout layout, int missing, int input_id, size_t 
       store_symbol(output + t + output_shift, _mm256_xor_si256(value, from_forward ? reverse : forward));
     }
   });
-  if (!check_global_edges(layout, input_id, missing, size, work, parity)) {
-    return false;
-  }
-  return visit_global_edges(layout, output_id, missing, size, work, [&](size_t t, __m256i value) {
-    store_symbol(output + t, value);
-    return true;
-  });
+  write_global_edges(layout, output_id, missing, size, work, output);
 }
 
-bool recover_pair_with_both_globals(Layout layout, const ParityInput& forward,
+void recover_pair_with_both_globals(Layout layout, const ParityInput& forward,
                                     const ParityInput& reverse,
                                     const vector<pair<int, const char*>>& known_data,
                                     const vector<int>& missing, size_t size,
@@ -677,11 +652,9 @@ bool recover_pair_with_both_globals(Layout layout, const ParityInput& forward,
       store_symbol(c + t, value_c);
     }
   });
-  return check_global_edges(layout, layout.k, first, size, work, forward) &&
-         check_global_edges(layout, layout.k + 1, last, size, work, reverse);
 }
 
-bool recover_three_data(Layout layout, const ParityInput& forward, const char* local,
+void recover_three_data(Layout layout, const ParityInput& forward, const char* local,
                         const ParityInput& reverse,
                         const vector<pair<int, const char*>>& known_data,
                         const vector<int>& missing, size_t size,
@@ -805,8 +778,6 @@ bool recover_three_data(Layout layout, const ParityInput& forward, const char* l
     eliminate.template operator()<true>(interior_end, ready);
     solved = ready;
   }
-  return check_global_edges(layout, layout.k, first, size, work, forward) &&
-         check_global_edges(layout, layout.k + 1, last, size, work, reverse);
 }
 
 int recover_fasttt(Layout layout, const vector<int>& equations, const set<int>& helpers,
@@ -853,14 +824,13 @@ int recover_fasttt(Layout layout, const vector<int>& equations, const set<int>& 
     }
   }
   if (count == 1 && targets.size() == 2 && layout.is_global(equations.front())) {
-    return recover_single_and_global(layout, missing.front(), equations.front(), size,
-                                     parities.front(), known_data, work) ? 0 : -EIO;
+    recover_single_and_global(layout, missing.front(), equations.front(), size,
+                              parities.front(), known_data, work);
+    return 0;
   }
   if (count == 1 && targets.size() == count) {
+    // The selected equation contains the missing shard.
     const int shift = layout.parity_shift(equations.front(), missing.front());
-    if (shift < 0) {
-      return -EIO;
-    }
     vector<ShiftedInput> residual_inputs;
     for (const auto& [id, data] : known_data) {
       const int input_shift = layout.parity_shift(equations.front(), id);
@@ -868,27 +838,32 @@ int recover_fasttt(Layout layout, const vector<int>& equations, const set<int>& 
         residual_inputs.push_back({data, size_t(input_shift) * shift_bytes});
       }
     }
-    return recover_single(parities.front(), residual_inputs, size,
-                          size_t(shift) * shift_bytes, work.at(missing.front()).c_str()) ? 0 : -EIO;
+    recover_single(parities.front(), residual_inputs, size,
+                   size_t(shift) * shift_bytes, work.at(missing.front()).c_str());
+    return 0;
   }
   if (count == 2 && !layout.is_global(equations[0]) &&
       layout.is_global(equations[1]) && layout.group_of(missing[0]) == layout.group_of(missing[1])) {
     const int input_id = equations[1];
     const int output_id = input_id == layout.k ? layout.k + 1 : layout.k;
     if (targets.count(output_id)) {
-      return recover_same_group_pair<true>(layout, input_id, output_id, parities[1], parities[0].main,
-                                          known_data, missing, size, work) ? 0 : -EIO;
+      recover_same_group_pair<true>(layout, input_id, output_id, parities[1], parities[0].main,
+                                   known_data, missing, size, work);
+    } else {
+      recover_same_group_pair<false>(layout, input_id, output_id, parities[1], parities[0].main,
+                                    known_data, missing, size, work);
     }
-    return recover_same_group_pair<false>(layout, input_id, output_id, parities[1], parities[0].main,
-                                         known_data, missing, size, work) ? 0 : -EIO;
+    return 0;
   }
   if (count >= 2 && equations[count - 2] == layout.k && equations.back() == layout.k + 1) {
     if (count == 3) {
-      return recover_three_data(layout, parities[1], parities[0].main, parities[2],
-                                known_data, missing, size, work) ? 0 : -EIO;
+      recover_three_data(layout, parities[1], parities[0].main, parities[2],
+                         known_data, missing, size, work);
+    } else {
+      recover_pair_with_both_globals(layout, parities[0], parities[1],
+                                    known_data, missing, size, work);
     }
-    return recover_pair_with_both_globals(layout, parities[0], parities[1],
-                                         known_data, missing, size, work) ? 0 : -EIO;
+    return 0;
   }
   return -EIO;
 }
@@ -980,7 +955,7 @@ int ErasureCodeTsxLrc::make_repair_plan(const set<int>& want,
                                       RepairPlan* plan) const
 {
   *plan = {};
-  if (layers.size() != 3 || !valid_ids(want) || !valid_ids(available)) {
+  if (!valid_ids(want) || !valid_ids(available)) {
     return -EINVAL;
   }
   const Layout layout{data_chunks};
@@ -1055,7 +1030,7 @@ int ErasureCodeTsxLrc::make_repair_plan(const set<int>& want,
   }
   reverse(plan->steps.begin(), plan->steps.end());
   plan->inputs = std::move(needed);
-  return contains(available, plan->inputs) ? 0 : -EIO;
+  return 0;
 }
 
 int ErasureCodeTsxLrc::_minimum_to_decode(const set<int>& want,
@@ -1071,23 +1046,12 @@ int ErasureCodeTsxLrc::_minimum_to_decode(const set<int>& want,
   return r;
 }
 
-int ErasureCodeTsxLrc::encode_chunks(const set<int>& want,
+int ErasureCodeTsxLrc::encode_chunks(const set<int>&,
                                     map<int, bufferlist>* encoded)
 {
-  if (layers.size() != 3 || !valid_ids(want) || encoded->size() != get_chunk_count()) {
-    return -EINVAL;
-  }
+  // ErasureCode::encode_prepare supplies equal-sized, symbol-aligned shards.
   const Layout layout{data_chunks};
-  const auto size = encoded->begin()->second.length();
-  if (size % shift_bytes || size > numeric_limits<unsigned>::max() - layout.tail_size()) {
-    return -EINVAL;
-  }
-  for (const auto& chunk : *encoded) {
-    if (size == 0 || chunk.first < 0 || static_cast<unsigned>(chunk.first) >= get_chunk_count() ||
-        chunk.second.length() != size || !chunk.second.is_contiguous()) {
-      return -EINVAL;
-    }
-  }
+  const auto size = encoded->at(0).length();
   write_parities<true>(layout, size, *encoded);
   RedisTails tails(redis_port, layout);
   return tails.enabled() ? tails.store({layout.k, layout.k + 1}, size, *encoded) : 0;
@@ -1107,7 +1071,7 @@ int ErasureCodeTsxLrc::decode_chunks(const set<int>& want,
   if (r) {
     return fail(r);
   }
-  if (chunks.empty() || chunks.begin()->second.length() == 0) {
+  if (chunks.empty()) {
     return fail(-EINVAL);
   }
   const Layout layout{data_chunks};
@@ -1130,14 +1094,7 @@ int ErasureCodeTsxLrc::decode_chunks(const set<int>& want,
       return fail(-EINVAL);
     }
   }
-  for (unsigned id = 0; id < get_chunk_count(); ++id) {
-    auto chunk = decoded->find(id);
-    const auto length = known.count(id) ? expected_length(id) : prepared_size;
-    if (chunk == decoded->end() || chunk->second.length() != length) {
-      // Low-level entry requires Ceph's prepared work buffers.
-      return fail(-EINVAL);
-    }
-  }
+  // ErasureCode::_decode supplies work buffers for all shard IDs.
   RedisTails tails(redis_port, layout);
   set<int> rebuilt_globals;
   for (const auto& step : plan.steps) {
