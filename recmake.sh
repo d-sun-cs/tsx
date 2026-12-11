@@ -12,9 +12,6 @@ ceph=$(cd "$tsx/../../.." && pwd)
 build=${BUILD_DIR:-$ceph/build}
 prefix=${INSTALL_PREFIX:-/usr/local}
 [[ "$build" == /* && "$prefix" == /* ]] || { echo "Use absolute BUILD_DIR and INSTALL_PREFIX" >&2; exit 2; }
-[[ $(git -C "$ceph" rev-parse HEAD) == 6b0e988052ec84cf2d4a54ff9bbbc5e720b621ad ]] || {
-  echo "Use official Ceph v18.2.7 with TSX in src/erasure-code/tsx" >&2; exit 1;
-}
 if git -C "$ceph" submodule status --recursive | grep -E '^[-+U]' >/dev/null; then
   echo "Align submodules with git submodule update --init --recursive" >&2; exit 1
 fi
@@ -26,11 +23,7 @@ if [[ -f "$build/CMakeCache.txt" ]]; then
     echo "Experimental compiler flags found; choose a new BUILD_DIR" >&2; exit 1
   fi
 fi
-# Idempotent integration: never overwrite conflicting parent edits.
-if ! git -C "$ceph" apply --reverse --check "$tsx/ceph-v18.2.7.patch" 2>/dev/null; then
-  git -C "$ceph" apply --check "$tsx/ceph-v18.2.7.patch"
-  git -C "$ceph" apply "$tsx/ceph-v18.2.7.patch"
-fi
+bash "$tsx/update_cmake.sh"
 cmake -S "$ceph" -B "$build" -G Ninja \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=gcc-11 -DCMAKE_CXX_COMPILER=g++-11 \
   -DCMAKE_C_FLAGS= -DCMAKE_CXX_FLAGS= -DCMAKE_INSTALL_PREFIX="$prefix" \
@@ -42,7 +35,7 @@ cmake -S "$ceph" -B "$build" -G Ninja \
   -DWITH_JAEGER=OFF -DWITH_LTTNG=OFF -DWITH_BABELTRACE=OFF -DWITH_OPENLDAP=OFF \
   -DWITH_SYSTEMD=OFF -DWITH_LIBURING=OFF -DWITH_BLUESTORE=OFF -DWITH_CCACHE=OFF
 cmake --build "$build" --parallel "$jobs" --target \
-  ceph_erasure_code_benchmark ec_tsx ec_tsx2 ec_tsx4 ec_tsxse \
+  ceph_erasure_code_benchmark_tsx ec_tsx ec_tsx2 ec_tsx4 ec_tsxse \
   ec_tsxnaive ec_tsxmap ec_tsxwin ec_tsxmerge ec_isa ec_jerasure \
   ec_tsx_lrc ceph_test_erasure_code_tsx_lrc ec_tsx_mt ceph_test_erasure_code_tsx_mt
 # Install only these three plugin subdirectories, not the whole Ceph project.
@@ -50,7 +43,7 @@ for plugin in tsx isa jerasure; do
   cmake -P "$build/src/erasure-code/$plugin/cmake_install.cmake"
 done
 echo "Installed EC plugins: $prefix/lib/ceph/erasure-code"
-echo "Benchmark: $build/bin/ceph_erasure_code_benchmark"
+echo "Benchmark: $build/bin/ceph_erasure_code_benchmark_tsx"
 echo "FastTT-LRC tests: bash $tsx/check_lrc.sh"
 echo "LRC in-memory benchmark: bash $tsx/coding_benchmark_lrc.sh"
 echo "Multithreaded FastTT in-memory tests: bash $tsx/coding_benchmark_mt.sh"

@@ -80,7 +80,7 @@ Redis 只模拟移位尾部的写入和读取。同键写入会覆盖旧值。�
 
 `write_local` 直接读取 `helpers={0,1,3,10}`，对四个输入做 XOR 并写到片号 2。恢复后保留有效的 0、1、2、3、10，清理未填条目。
 
-用 `bash coding_benchmark_lrc.sh 2048 20` 可在本机 Redis 下验证。`--use-minimum` 只给解码器选中的片，`--decode-only-erased` 把本例目标设为{2}，`--verify` 逐字节比较。日志会显示四个输入 `helpers=0,1,3,10`。
+用 `bash coding_benchmark_lrc.sh 2048 20` 可验证本例。脚本使用 `ceph_erasure_code_benchmark_tsx`，按插件返回的总片数保留 0～11 号片。`--use-minimum` 只给解码器选中的片，`--decode-only-erased` 把本例目标设为 `{2}`，`--verify` 逐字节比较。日志会显示四个输入 `helpers=0,1,3,10`。官方工具按 profile 的 `k+m` 请求编码输出，本例的 10、11 号局部校验不会保留。
 
 局部／全局由 `make_repair_plan(want,available)` 判断，Ceph不传策略标志：
 
@@ -139,6 +139,4 @@ Redis 只模拟移位尾部的写入和读取。同键写入会覆盖旧值。�
 
 例如 `k=8` 时，先用 D0、D1 的同位置 XOR 初始化 L0，再异或 D2、D3 完成 L0。若 `k=6`，D2、D3 是跨组的一对，D2 累加到 L0，D3 初始化 L1。每对向量同时按各自移位更新 G+、G−。校验算完后，Redis 模式批量写入两份移位尾部。
 
-两种 FastTT 模式当前都限于单机工具。性能实验使用 `fasttt-redis`，计时包含 Redis 建连和命令。片内尾部模式保留为正确性参考。
-
-Ceph基类已通过项目补丁传播 `encode_chunks` 错误，并在失败时清理输出。Redis 写失败会使编码失败，读取缺键或错误长度会使所选联合解码路径返回错误。安装、验证记录和接续步骤见 [开发交接](agent/fasttt-handoff.md)。
+单机实验默认把尾部留在片内。需要复测外置尾部时，显式运行 `bash coding_benchmark_lrc.sh 2048 20 fasttt-redis`，计时包含 Redis 建连和命令。Redis 写失败时，官方 Ceph v18.2.7 的 `encode()` 仍可能返回成功，因为它没有使用 `encode_chunks()` 的返回值。读取缺键或错误长度仍会使对应解码路径返回错误。 [开发交接](agent/fasttt-handoff.md)

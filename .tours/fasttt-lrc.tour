@@ -6,9 +6,9 @@
   "steps": [
     {
       "title": "发起编码",
-      "file": "../../test/erasure-code/ceph_erasure_code_benchmark.cc",
+      "file": "ceph_erasure_code_benchmark.cc",
       "pattern": "^    code = erasure_code->encode\\(want_to_encode, in, &encoded\\);$",
-      "description": "## 发起编码\n\n**调用路径 · 编码 · 发起请求**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`\n\n本轮用默认 `8` 个数据片，生成 `2` 个全局校验片和 `2` 个局部校验片。benchmark 先按 profile 创建 `tsx_lrc`，按 `-s` 构造原始输入 `in`。这里把生成全部 `12` 片的请求交给 `encode`，`encoded` 是输出表。\n\n先跟这一次调用走完编码，再从同一组编码结果模拟 `D2` 缺失和 `D0、D1` 同组缺失。"
+      "description": "## 发起编码\n\n**调用路径 · 编码 · 发起请求**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`\n\n本轮用默认 `8` 个数据片，生成 `2` 个全局校验片和 `2` 个局部校验片。benchmark 先按 profile 创建 `tsx_lrc`，按 `-s` 构造原始输入 `in`。`want_to_encode={0,…,11}` 指明要交回全部 `12` 片，`encoded` 是按片号填充的输出表。\n\n先跟这一次调用走完编码，再从同一组编码结果模拟 `D2` 缺失和 `D0、D1` 同组缺失。"
     },
     {
       "title": "基类切片并分配",
@@ -26,17 +26,17 @@
       "title": "分窗并复用一对输入",
       "file": "ErasureCodeTsxLrc.cc",
       "pattern": "^    const size_t length = min\\(window_bytes, size \\- begin\\);$",
-      "description": "## 分窗并复用一对输入\n\n**调用路径 · 编码 · 计算校验**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities<true>()`\n\n外层一次处理每片的 16 个符号（每个 32 B）。这是原论文 **CFWP（Cache-Friendly Window Partitioning）** 在编码中的落点。窗内按相邻片对处理，已经加载的上一位置保留在寄存器。以 `D0/D1` 为例，从这对数据在 G 中的写入起点数，第 `t` 处的两份贡献分别是 `D0[t] XOR D1[t−1]` 和 `D1[t] XOR D0[t−1]`。这是 **NMA（Neighbor-Merging Access）**。\n\nFastTT-LRC 在同一轮用两个当前值再做同位置 XOR，写进 L0。后面的片对按局部组继续更新相应的 L。于是增加局部校验也能复用这趟输入读取。"
+      "description": "## 分窗并复用一对输入\n\n**调用路径 · 编码 · 计算校验**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities<true>()`\n\n外层一次处理每片的 16 个符号（每个 32 B）。这是原论文 **CFWP（Cache-Friendly Window Partitioning）** 在编码中的落点。窗内按相邻片对处理，已经加载的上一位置保留在寄存器。以 `D0/D1` 为例，从这对数据在 G 中的写入起点数，第 `t` 处的两份贡献分别是 `D0[t] XOR D1[t−1]` 和 `D1[t] XOR D0[t−1]`。这是 **NMA（Neighbor-Merging Access）**。\n\nFastTT-LRC 在同一轮用两个当前值再做同位置 XOR，写进 L0。后面的片对按局部组继续更新相应的 L。于是增加局部校验也能复用这趟输入读取。\n\n具体数值见 [add_window 怎样计算重叠][FastTT-LRC 源码注释#2]。"
     },
     {
       "title": "编码返回所需片",
       "file": "../ErasureCode.cc",
       "pattern": "^    if \\(want_to_encode\\.count\\(i\\) == 0\\)$",
-      "description": "## 编码返回所需片\n\n**调用路径 · 编码 · 返回结果**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`\n\n`write_parities` 返回到 `encode_chunks`。如果启用 Redis，先把全局校验的移位尾部另存，再返回等长主片。低层返回成功后，控制流回到这里，基类按 `want` 保留调用者要求的片。内存测试要全套片，后续可以从中模拟任意擦除。"
+      "description": "## 编码返回所需片\n\n**调用路径 · 编码 · 返回结果**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`\n\n`write_parities` 返回到 `encode_chunks`。如果启用 Redis，先把全局校验的移位尾部另存，再返回等长主片。低层返回成功后，控制流回到这里，基类按 `want_to_encode` 保留调用者要求的片。内存测试要全套片，后续可以从中模拟任意擦除。"
     },
     {
       "title": "准备一次缺片请求",
-      "file": "../../test/erasure-code/ceph_erasure_code_benchmark.cc",
+      "file": "ceph_erasure_code_benchmark.cc",
       "pattern": "^      available\\.erase\\(\\*i\\);$",
       "description": "## 准备一次缺片请求\n\n**调用路径 · 解码 · 模拟擦除**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()`\n\n解码测试先调用同一个 `encode` 得到完整参考值，再从 `available` 移除指定片。原始 `encoded` 留着供校验。打开 `--decode-only-erased` 和 `--use-minimum` 后，`decode_once` 将被移除的片号作为目标，把尚可取得的片号交给 `minimum_to_decode`。接下来先看只缺 D2，之后再看同组双缺片。"
     },
@@ -44,19 +44,19 @@
       "title": "读前规划只返回片号",
       "file": "ErasureCodeTsxLrc.cc",
       "pattern": "^  int r = make_repair_plan\\(want, available, &plan\\);$",
-      "description": "## 读前规划只返回片号\n\n**调用路径 · 解码 · 读前选片**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `ErasureCode::minimum_to_decode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::_minimum_to_decode()`  \n**首次用到** `RepairPlan` 在 `_minimum_to_decode()` 创建。`Layer` 在 `layers_init()` 填写。  \n**定义位置** `ErasureCodeTsxLrc.h` → `ErasureCodeTsxLrc` → `RepairPlan`、`Layer`\n\n`_minimum_to_decode` 调 `make_repair_plan`。`Layer` 给出每层的成员片号，规划先找恰缺一片的局部组。全局步骤还可以把 L 与 G 联立。只缺 `D2` 时选 `D0、D1、D3、L0`。同组缺 `D0、D1` 且 G+ 可用时，选 `L0、G+` 以及 `D2..D7`。\n\n`RepairPlan` 中的 `inputs` 是外部需要读的片，`steps` 是取得字节以后要执行的计算。此时只把 `inputs` 返回给上层。"
+      "description": "## 读前规划只返回片号\n\n**调用路径 · 解码 · 读前选片**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `ErasureCode::minimum_to_decode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::_minimum_to_decode()`  \n**首次用到** `RepairPlan` 在 `_minimum_to_decode()` 创建。`Layer` 在 `layers_init()` 填写。  \n**定义位置** `ErasureCodeTsxLrc.h` → `ErasureCodeTsxLrc` → `RepairPlan`、`Layer`\n\n`want` 是上层要求交回的片号集合。沿本例 `--erased 2 --decode-only-erased`，`want={2}`（D2），`available={0,1,3,4,5,6,7,8,9,10,11}`（所有幸存片）。`_minimum_to_decode` 按 `Layer` 的成员表试局部修复，找到 L0 组恰缺一片，输出 `*minimum={0,1,3,10}`（D0、D1、D3、L0）。\n\n`RepairPlan` 中的 `inputs` 是外部需要读的片，`steps` 是取得字节以后要执行的计算。此时只把 `inputs` 返回给上层。"
     },
     {
       "title": "拿到选中的片再调用解码",
-      "file": "../../test/erasure-code/ceph_erasure_code_benchmark.cc",
+      "file": "ceph_erasure_code_benchmark.cc",
       "pattern": "^  int r = erasure_code->decode\\(targets, \\*inputs, &decoded, 0\\);$",
-      "description": "## 拿到选中的片再调用解码\n\n**调用路径 · 解码 · 把选中的片交给基类**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`\n\n选片返回后，内存测试从可用 map 取出这些片，组成 `inputs`。实际读前接口也给上层返回可请求的片号。调用公开 `decode` 后，Ceph 基类 `_decode` 先在 `decoded` 引用已读片、预留缺片空间，再把两张 map 交给 `decode_chunks`。"
+      "description": "## 拿到选中的片再调用解码\n\n**调用路径 · 解码 · 把选中的片交给基类**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`\n\n选片后调用 `decode({2}, *inputs, &decoded, 0)`。`{2}` 仍是请求目标，`inputs` 只含 0、1、3、10 号片的字节。基类 `_decode` 在 `decoded` 中引用已读片并预留缺片槽，再把目标和两张 map 交给 `decode_chunks`。"
     },
     {
       "title": "按计划调用局部或全局内核",
       "file": "ErasureCodeTsxLrc.cc",
       "pattern": "^  for \\(const auto& step : plan\\.steps\\) \\{$",
-      "description": "## 按计划调用局部或全局内核\n\n**调用路径 · 解码 · 执行修复计划**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `ErasureCode::decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::decode_chunks()`  \n**首次用到** 读前选片的 `make_repair_plan()` 创建每个步骤  \n**定义位置** `ErasureCodeTsxLrc.h` → `ErasureCodeTsxLrc` → `RepairStep`\n\n`decode_chunks` 先按实收 `chunks` 重新规划。`RepairStep` 保存本步的层号、可读辅助片、写入目标和所选方程。现在逐步执行。局部步骤调 `write_local`，全局步骤调 `recover_fasttt`。每步成功后才把生成的片号记为已知，供后续步骤使用。"
+      "description": "## 按计划调用局部或全局内核\n\n**调用路径 · 解码 · 执行修复计划**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `ErasureCode::decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::decode_chunks()`  \n**首次用到** 读前选片的 `make_repair_plan()` 创建每个步骤  \n**定义位置** `ErasureCodeTsxLrc.h` → `ErasureCodeTsxLrc` → `RepairStep`\n\n`decode_chunks` 收到的 `want` 还是 `{2}`，这次按实收 `chunks` 的键 `{0,1,3,10}` 重新规划。`RepairStep` 保存本步的层号、可读辅助片、写入目标和所选方程。现在逐步执行。局部步骤调 `write_local`，全局步骤调 `recover_fasttt`。每步成功后才把生成的片号记为已知，供后续步骤使用。"
     },
     {
       "title": "局部恢复直接写 D2",
@@ -74,7 +74,7 @@
       "title": "全局步骤选择求解方式",
       "file": "ErasureCodeTsxLrc.cc",
       "pattern": "^  const auto count = missing\\.size\\(\\);$",
-      "description": "## 全局步骤选择求解方式\n\n**调用路径 · 解码 · D0、D1 联合修复**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `ErasureCode::decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::decode_chunks()` → `recover_fasttt()`\n\n新一轮同时缺 D0、D1。选片得到 D2～D7、L0 和 G+。`decode_chunks` 调用 `recover_fasttt`，先数目标里真正缺失的数据片，再按选中的校验分派。这是 **TPS（Traversal Pattern Selection）** 在全局路径里的落点。\n\n| 本步需求 | 执行方法 |\n| --- | --- |\n| 数据都在，只重建 G | 重建一份用 `write_global`，同时重建两份用 `write_parities<false>`。见 [数据齐全时只重建 G+ 和 G−][FastTT-LRC 实现细节#80]。 |\n| 缺一个数据片 | 从一份校验扣掉已知项。若同时缺另一份 G，也可随即生成它 |\n| 同组缺两片，选中一份 L 和一份 G | `recover_same_group_pair` 按窗映射校验，再原地消元。如果还要补另一份 G，同一趟计算也更新它。 |\n| 缺三片，选中 G+、L、G− | 按片号从小到大映射三份校验。按窗代入幸存数据，从两端对应的输出得到当前符号，再解中间那片。见 [用三份校验恢复 D0、D1、D2][FastTT-LRC 实现细节#65]。 |\n| 缺两片，只选中 G+、G− | 从两份 G 扣除已知贡献，逐符号恢复两片数据 |"
+      "description": "## 全局步骤选择求解方式\n\n**调用路径 · 解码 · D0、D1 联合修复**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `ErasureCode::decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::decode_chunks()` → `recover_fasttt()`\n\n新一轮的 `want={0,1}`，选片得到 D2～D7、L0 和 G+。`decode_chunks` 调用 `recover_fasttt`，先数目标里真正缺失的数据片，再按选中的校验分派。这是 **TPS（Traversal Pattern Selection）** 在全局路径里的落点。\n\n| 本步需求 | 执行方法 |\n| --- | --- |\n| 数据都在，只重建 G | 重建一份用 `write_global`，同时重建两份用 `write_parities<false>`。见 [数据齐全时只重建 G+ 和 G−][FastTT-LRC 实现细节#80]。 |\n| 缺一个数据片 | 从一份校验扣掉已知项。若同时缺另一份 G，也可随即生成它 |\n| 同组缺两片，选中一份 L 和一份 G | `recover_same_group_pair` 按窗映射校验，再原地消元。如果还要补另一份 G，同一趟计算也更新它。 |\n| 缺三片，选中 G+、L、G− | 按片号从小到大映射三份校验。按窗代入幸存数据，从两端对应的输出得到当前符号，再解中间那片。见 [用三份校验恢复 D0、D1、D2][FastTT-LRC 实现细节#65]。 |\n| 缺两片，只选中 G+、G− | 从两份 G 扣除已知贡献，逐符号恢复两片数据 |"
     },
     {
       "title": "用 L0 和 G+ 联立",
@@ -96,7 +96,7 @@
     },
     {
       "title": "用原始编码结果核对恢复",
-      "file": "../../test/erasure-code/ceph_erasure_code_benchmark.cc",
+      "file": "ceph_erasure_code_benchmark.cc",
       "pattern": "^      if \\(!expected_chunk->second\\.contents_equal\\(actual_chunk->second\\)\\) \\{$",
       "description": "## 用原始编码结果核对恢复\n\n**调用路径 · 校验 · 比对恢复结果**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`\n\n回到 `decode_once` 后，测试查原始 `all_chunks`，先比较目标片长，再比较每个字节。这一轮接口调用到这里结束。\n\n要沿同一条线看到函数体内部、首次出现的结构和实际返回语句，可以从 [从脚本传入一次编码][FastTT-LRC 实现细节#1] 开始细读。"
     }

@@ -22,7 +22,7 @@ tsx=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ceph=$(cd "$tsx/../../.." && pwd)
 build=${BUILD_DIR:-$ceph/build}
 plugins=${PLUGIN_DIR:-${INSTALL_PREFIX:-/usr/local}/lib/ceph/erasure-code}
-bench=$build/bin/ceph_erasure_code_benchmark
+bench=$build/bin/ceph_erasure_code_benchmark_tsx
 test -x "$bench" || { echo "Run bash recmake.sh first" >&2; exit 1; }
 [[ $(redis-cli ping) == PONG ]] || { echo "Start the experiment's local Redis first" >&2; exit 1; }
 cpu=${CPU:-$(awk '/Cpus_allowed_list/ {split($2,a,/[,-]/); print a[1]}' /proc/self/status)}

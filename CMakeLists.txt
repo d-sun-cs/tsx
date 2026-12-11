@@ -193,6 +193,12 @@ set_target_properties(ec_tsx_mt PROPERTIES INSTALL_RPATH "")
 install(TARGETS ec_tsx_mt DESTINATION ${erasure_plugin_dir})
 
 if(WITH_TESTS)
+  add_executable(ceph_erasure_code_benchmark_tsx
+    ceph_erasure_code_benchmark.cc
+    $<TARGET_OBJECTS:erasure_code_objs>)
+  target_link_libraries(ceph_erasure_code_benchmark_tsx
+    ceph-common Boost::program_options global ${CMAKE_DL_LIBS})
+
   add_executable(ceph_test_erasure_code_tsx_lrc TestErasureCodeTsxLrc.cc)
   target_include_directories(ceph_test_erasure_code_tsx_lrc PRIVATE "${HIREDIS_INCLUDE_DIR}")
   target_link_libraries(ceph_test_erasure_code_tsx_lrc

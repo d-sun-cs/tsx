@@ -21,7 +21,7 @@ tsx=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ceph=$(cd "$tsx/../../.." && pwd)
 build=${BUILD_DIR:-$ceph/build}
 plugins=${PLUGIN_DIR:-${INSTALL_PREFIX:-/usr/local}/lib/ceph/erasure-code}
-bench=$build/bin/ceph_erasure_code_benchmark
+bench=$build/bin/ceph_erasure_code_benchmark_tsx
 driver=$build/bin/ceph_test_erasure_code_tsx_mt
 [[ -x "$bench" && -x "$driver" && -f "$plugins/libec_tsx_mt.so" ]] || {
   echo "Build and install the EC targets with bash recmake.sh first" >&2

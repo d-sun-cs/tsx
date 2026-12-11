@@ -1,0 +1,163 @@
+{
+  "$schema": "https://aka.ms/codetour-schema",
+  "title": "FastTT-LRC 源码注释",
+  "description": "按主题查某个函数和变量的作用，包含实际字节范围、片号和边界例子。",
+  "steps": [
+    {
+      "title": "WrittenParity 的已写范围",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^struct WrittenParity \\{$",
+      "description": "## WrittenParity 的已写范围\n\n**位置** `ErasureCodeTsxLrc.cc` → `WrittenParity`\n\n每份全局校验各有一个 `WrittenParity`。`output` 指向整份校验的首字节，`[begin,end)` 记下已经写入贡献的字节范围，初始是 `[0,0)`。这些位置已可读出旧值做 XOR，后续片对仍可能补进新的贡献。\n\n例如 G+ 的 `D0/D1` 在第一个输入窗填好后，`output` 仍指向 G+ 开头，`begin=0`、`end=544`。下一对 `D2/D3` 用这个范围判断哪里已有旧值。看 [add_window 怎样计算重叠][#2]。"
+    },
+    {
+      "title": "add_window 怎样计算重叠",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^    const ParityWindow window\\{$",
+      "description": "## add_window 怎样计算重叠\n\n**位置** `ErasureCodeTsxLrc.cc` → `WrittenParity` → `add_window()`\n\n`start/stop` 是本片对在整份校验里的目标字节范围。第一个 512 B 输入窗中，G+ 的 `D0/D1` 先填 `[0,544)`。轮到 `D2/D3` 时，传入 `start=64`、`stop=608`，两范围重叠于 `[64,544)`。\n\n两行 `clamp` 将旧的 `begin=0`、`end=544` 截到 `[64,608]` 中，得到 64 和 544。再减去 `start=64`，返回的窗口以字节 64 为原点。\n\n| 成员 | 这次的值 |\n| --- | --- |\n| `output` | G+ 的首地址加 64 B |\n| `overlap_begin` | `0` |\n| `overlap_end` | `480` |\n\n重叠范围用当前窗口的相对坐标，终点 480 不含在内。初次调用时两个重叠端点相等，表示整个窗口都是首写。相关位置见 [ParityWindow::add 怎样选择写法][#4] 与 [add_window 怎样更新已写边界][#3]。"
+    },
+    {
+      "title": "add_window 怎样更新已写边界",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^    begin = begin == end \\? start : min\\(begin, start\\);$",
+      "description": "## add_window 怎样更新已写边界\n\n**位置** `ErasureCodeTsxLrc.cc` → `WrittenParity` → `add_window()`\n\n代码先按旧边界生成 `ParityWindow`，再登记本次将写的范围。`begin==end` 表示初始范围为空，因此第一次直接取 `start`。后续取两次范围的最左和最右端。当前遍历产生的连续窗口相交或接壤，所以两个端点就能描述整段已写位置。\n\n例如 G− 在第一个输入窗处理 `D0/D1` 时写 `[192,736)`，这是第一次调用，`begin` 变为 192。处理 `D2/D3` 时本次写 `[128,672)`，新范围扩成 `[128,736)`，返回的相对重叠是 `[64,544)`。同一份 G 的下一次 `add_window` 开始前，片对的所有 `add` 已经执行完。回看 [add_window 怎样计算重叠][#2]。"
+    },
+    {
+      "title": "ParityWindow::add 怎样选择写法",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^  void add\\(size_t offset, __m256i symbol\\) const$",
+      "description": "## ParityWindow::add 怎样选择写法\n\n**位置** `ErasureCodeTsxLrc.cc` → `ParityWindow` → `add()`\n\n`add` 表示加入一份 XOR 贡献。`offset` 从本次窗口的 `output` 开始数。窗口的重叠区内执行 `xor_symbol`，它加载旧值、异或新贡献、再写回。其余位置执行 `store_symbol`，直接写入首份贡献。\n\n例如 G+ 的 `D2/D3` 窗口从字节 64 开始，重叠是 `[0,480)`。`add(0, value)` 在 G+ 的字节 64 处做 XOR，`add(480, value)` 在字节 544 处直接写。这样首写可以省去预清零和读取旧值。回看 [add_window 怎样计算重叠][#2]。"
+    },
+    {
+      "title": "pair_length 为什么多 32 B",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^    const size_t pair_length = length \\+ shift_bytes;$",
+      "description": "## pair_length 为什么多 32 B\n\n**位置** `ErasureCodeTsxLrc.cc` → `write_parities()` → 片对的输出范围\n\n`length` 是每个输入片本窗的字节数。对于整窗，它等于 `16×32=512`。相邻两个数据片在同一份 G 中的移位相差一个符号，两段各 512 B 的贡献合起来跨度是 `512+32=544`。\n\n以 G+ 的 `D2/D3` 为例，输入窗从 0 开始，D2 写 `[64,576)`，D3 写 `[96,608)`。两个范围合起来就是 `add_window(64,608)`。G− 中位置靠前的是奇数片，因此代码用 `data+1` 算 `minus_offset`。实际传参见 [add_window 怎样计算重叠][#2]。"
+    },
+    {
+      "title": "prev_even 和 prev_odd 为什么从零开始",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^      auto prev_even = _mm256_setzero_si256\\(\\);$",
+      "description": "## prev_even 和 prev_odd 为什么从零开始\n\n**位置** `ErasureCodeTsxLrc.cc` → `write_parities()` → 片对的寄存器\n\n两个寄存器保存这对片上一次循环读取的符号。对 G+，当前位置用 `current_even XOR prev_odd`。对 G−，用 `current_odd XOR prev_even`。进入新输入窗时，前一个窗已经通过末尾的 `add(length, …)` 交出了它移出去的最后一个符号，所以本窗的两个寄存器从零开始。\n\n以 G+ 的 `D0/D1` 为例，第一个窗结束时，`plus.add(512, prev_odd)` 把 `D1[15]` 写进 `G+[16]`。下一个窗的第一次 `plus.add(0, …)` 把 `D0[16]` 累加到同一地址。其他片对也可贡献到这个地址。写法由 [ParityWindow::add 怎样选择写法][#4] 决定。"
+    },
+    {
+      "title": "WriteLocals 控制本次校验输出",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^template<bool WriteLocals>$",
+      "description": "## WriteLocals 控制本次校验输出\n\n**位置** `ErasureCodeTsxLrc.cc` → `write_parities()`\n\n正常编码调用 `write_parities<true>`，复用同一批输入更新 G+、G−、L0 和 L1。解码时数据齐全、当前步骤要求重建两份 G，调用 `write_parities<false>`，同一趟分窗遍历只写两份 G。`if constexpr` 在编译时保留对应代码，`false` 的版本省去局部片地址计算与写入。\n\n两个局部校验仍属于码字。它们若需要重建，由 `write_local` 按组处理。双 G 的调用点见 [数据齐全时只重建 G+ 和 G−][FastTT-LRC 实现细节#80]。"
+    },
+    {
+      "title": "next_local 处理跨组片对",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^        if \\(group != layout\\.group_of\\(data \\+ 1\\)\\) \\{$",
+      "description": "## next_local 处理跨组片对\n\n**位置** `ErasureCodeTsxLrc.cc` → `write_parities()` → 本片对的局部目标\n\n`local` 指向偶数片所在组的局部校验窗口。两片同组时，把它们当前的符号异或，组内第一对直接写，后续片对累加。`next_local` 有地址时，表示奇数片已进入下一组。\n\n例如 `k=6` 时，前组为 D0～D2，后组为 D3～D5。遇到 `D2/D3`，D2 累加到已有 D0/D1 贡献的 L0，D3 直接初始化 L1。后面的 `D4/D5` 再累加到 L1。"
+    },
+    {
+      "title": "parity_shift 返回符号数",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^  int parity_shift\\(int parity, int data\\) const$",
+      "description": "## parity_shift 返回符号数\n\n**位置** `ErasureCodeTsxLrc.cc` → `Layout` → `parity_shift()`\n\n输入是校验片号和数据片号。返回值表示一个数据符号写进该校验时要向后移几个 32 B 的符号，换算到指针偏移才乘 `shift_bytes`。G+ 使用数据片号 `j`，G− 使用 `k−1−j`，因此两个 G 的移位随片号以相反方向变化。\n\n例如 `k=8`、数据片为 D3，G+ 的返回值是 3，字节位移为 96 B。G− 返回 4，位移为 128 B。L0 返回 0，表示同位置 XOR。L1 返回 −1，表示缺少这一项。分组见 [Layer 保存每一层的片号][#15]。"
+    },
+    {
+      "title": "get_chunk_size 计算每片对齐长度",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^unsigned int ErasureCodeTsxLrc::get_chunk_size\\(unsigned int object_size\\) const$",
+      "description": "## get_chunk_size 计算每片对齐长度\n\n**位置** `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc` → `get_chunk_size()`\n\n`object_size` 是这次编码传进来的原始字节数。基类需要一个所有数据片共用的长度 `B`，才能按 `i×B` 切片。由于一次处理 32 B，给每片多留一个符号，就能给这一块输入多容纳 `k×32` 字节。\n\n例如 `k=8`、输入 257 B。每片一个符号一共只装 256 B，所以 `stripes` 向上取整为 2，返回每片 64 B。基类用这个长度切片并补零。G 的额外空间由 [prepare_global 为完整校验准备空间][#11] 处理。"
+    },
+    {
+      "title": "prepare_global 为完整校验准备空间",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^char\\* prepare_global\\(Layout layout, int id, unsigned size, map<int, bufferlist>\\& work\\)$",
+      "description": "## prepare_global 为完整校验准备空间\n\n**位置** `ErasureCodeTsxLrc.cc` → `prepare_global()`\n\n`size` 是数据片长度。`prepare_global` 取得片号 `id` 对应的输出槽，长度合适就复用，长度不符就换成一段新的 32 B 对齐缓冲并返回首地址。\n\n`k=8`、数据片 2 MiB 时，每份 G 要再留 `7×32=224 B`。这是编码或重建时需要写的完整区间。普通内存模式交回长片，Redis 模式写完尾部后调用 [RedisTails::store 在写成功后缩短输出][#14]。"
+    },
+    {
+      "title": "ParityInput 把全局校验当作连续坐标",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^  const char\\* symbol_at\\(size_t offset\\) const$",
+      "description": "## ParityInput 把全局校验当作连续坐标\n\n**位置** `ErasureCodeTsxLrc.cc` → `ParityInput` → `symbol_at()`\n\n`main` 指向主片，`main_size` 是该地址可读的长度，`tail` 持有 Redis 回复，让外部尾部在求解期间有效。`symbol_at` 接收从校验开头算起的字节偏移，再换算到相应地址。\n\n例如数据片长 4096 B，`k=8`。片内模式的 G 有 `main_size=4320`，`symbol_at(4096)` 返回 `main+4096`。Redis 模式下 `main_size=4096`，同一个调用返回 `tail->str`，即外置尾部的首字节。跨界复制见 [copy_window 怎样跨过主片边界][#13]。"
+    },
+    {
+      "title": "copy_window 怎样跨过主片边界",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^  void copy_window\\(char\\* dest, size_t offset, size_t length\\) const$",
+      "description": "## copy_window 怎样跨过主片边界\n\n**位置** `ErasureCodeTsxLrc.cc` → `ParityInput` → `copy_window()`\n\n`offset` 从校验开头计算，`dest` 已经指向缺片中需要初始化的位置。函数先计算主片还可以提供多少字节，再复制剩余的尾部。解码后续会在 `dest` 所在的输出槽原地代入、消元。\n\n例如 Redis 模式主片 4096 B，要求从偏移 4064 复制 96 B。`main_bytes=32`，第一次复制从 `main+4064` 写 32 B。第二次从 `symbol_at(4096)` 起写 64 B 到 `dest+32`。读地址的选择见 [ParityInput 把全局校验当作连续坐标][#12]。"
+    },
+    {
+      "title": "RedisTails::store 在写成功后缩短输出",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^      work\\.at\\(id\\)\\.splice\\(size, tail_size\\);$",
+      "description": "## RedisTails::store 在写成功后缩短输出\n\n**位置** `ErasureCodeTsxLrc.cc` → `RedisTails` → `store()`\n\n调用时 `work[id]` 已经包含完整 G。`store` 先取 `[size,size+tail_size)` 的字节，随 `MSET` 保存。成功后 `splice` 从同一个输出槽删去这段尾部，前 `size` 字节继续引用原缓冲，返回给调用者的逻辑片长就是 `size`。\n\n例如 `k=8`、数据片 2 MiB，计算时 G 的片长是 2 MiB + 224 B，函数成功返回前已裁成 2 MiB。编码和重建校验都会用到这一步。缓冲的长度来自 [prepare_global 为完整校验准备空间][#11]。"
+    },
+    {
+      "title": "Layer 保存每一层的片号",
+      "file": "ErasureCodeTsxLrc.h",
+      "pattern": "^  struct Layer \\{$",
+      "description": "## Layer 保存每一层的片号\n\n**位置** `ErasureCodeTsxLrc.h` → `ErasureCodeTsxLrc` → `Layer`\n\n`data`、`coding` 分别列出这一层使用的数据片号与校验片号，编号都可直接拿去查 `bufferlist` 的 map。`k=8` 时，第 0 层为 D0～D7 和 G+、G−（片号 8、9）。第 1 层为 D0～D3 和 L0（片号 10），第 2 层为 D4～D7 和 L1（片号 11）。\n\n规划器遍历某个局部层时，把成员分成手里已有的和缺失的。只缺一个成员就可以从同组其余成员 XOR 恢复。实际要读什么由 [RepairStep 记录本步的输入和产物][#16] 描述。"
+    },
+    {
+      "title": "RepairStep 记录本步的输入和产物",
+      "file": "ErasureCodeTsxLrc.h",
+      "pattern": "^  struct RepairStep \\{$",
+      "description": "## RepairStep 记录本步的输入和产物\n\n**位置** `ErasureCodeTsxLrc.h` → `ErasureCodeTsxLrc` → `RepairStep`\n\n`layer` 决定走局部 XOR 还是 FastTT 联合求解。`helpers` 是这一步会用到的片，`targets` 是这一步写出的片。全局步骤的 `equations` 按顺序列出选中的校验片，也是 `helpers` 的一部分。局部 XOR 步骤的 `equations` 为空。\n\n例如同组 D0、D1 缺失且选中 L0、G+，在 `k=8` 时有 `layer=0`、`targets={0,1}`、`equations={10,8}`。`helpers` 包含 D2～D7 和这两份校验。其他步骤恢复出的片也能成为 helper，读前集合由 [RepairPlan.inputs 怎样排除中间产物][#18] 倒推。"
+    },
+    {
+      "title": "make_matrix 用位表示方程里的移位",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^        matrix\\[row\\]\\[col\\] = Polynomial\\{1\\} << shift;$",
+      "description": "## make_matrix 用位表示方程里的移位\n\n**位置** `ErasureCodeTsxLrc.cc` → `make_matrix()`\n\n矩阵的行对应选中的校验方程，列对应当前缺片。单元格中的第 `s` 位为 1，表示该缺片以移位 `s` 参与这条方程。0 表示整项不存在，1 表示以移位 0 参与。\n\n例如行是 L0、G+，列是 D0、D1，矩阵是 `[[1,1],[1,2]]`。最后一个 `2` 表示 D1 在 G+ 中后移一符号。行列式按移位多项式计算，本例结果是 `0b11`，所以 `choose_equations` 可以选这两行。矩阵只在选方程时使用，数据字节的求解在对应的解码内核里进行。位移来源见 [parity_shift 返回符号数][#9]。"
+    },
+    {
+      "title": "RepairPlan.inputs 怎样排除中间产物",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^  for \\(auto i = candidates\\.rbegin\\(\\); i != candidates\\.rend\\(\\); \\+\\+i\\) \\{$",
+      "description": "## RepairPlan.inputs 怎样排除中间产物\n\n**位置** `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc` → `make_repair_plan()` → 倒推依赖\n\n`needed` 从请求的片号开始。倒着看每个候选步骤，如果它能生成某个需要的片，就把这一步留下，将它的产物从 `needed` 删除，再加入这一步的输入。最后将步骤翻回执行顺序，剩下的 `needed` 就是需要预读的片。\n\n例如 D0、D1、D4 都丢失。全局步骤要用 D4 恢复 D0、D1，倒推时会把 D4 加入依赖。再遇到用 D5～D7 和 L1 恢复 D4 的局部步骤，D4 就从预读集合移除。执行时先补 D4，再修 D0、D1。参见 [RepairStep 记录本步的输入和产物][#16]。"
+    },
+    {
+      "title": "known 区分预留的槽和有效分片",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^  set<int> known = ids_of\\(chunks\\);$",
+      "description": "## known 区分预留的槽和有效分片\n\n**位置** `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc` → `decode_chunks()`\n\n基类为缺片也在 `decoded` 里留了地址。函数刚进入时，只有 `chunks` 中的片号代表实际收到的数据，所以从它填 `known`。修复一步以后，把写完的 `step.targets` 加进去。\n\n例如只修 D2 时，开始 `known={0,1,3,10}`。局部 XOR 写进 `decoded[2]` 后加入 2。离开函数时删除其它没有读取也没有写完的槽。这里的 `known` 反映实际缓冲状态，规划器里的同名集合反映候选步骤执行后哪些片可用。"
+    },
+    {
+      "title": "ShiftedInput.offset 怎样用于取数",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^struct ShiftedInput \\{$",
+      "description": "## ShiftedInput.offset 怎样用于取数\n\n**位置** `ErasureCodeTsxLrc.cc` → `ShiftedInput`\n\n`data` 是某个输入片的首地址，`offset` 表示这个输入在目标校验里向后移多少字节。求目标偏移 `i` 的贡献时读取 `data + (i-offset)`，只有这个位置在输入片内才参与 XOR。\n\n例如 D3 对 G+ 的 `offset` 是 96 B，要求 G+ 字节 160 的贡献就读 D3 字节 64。若求 G+ 字节 64，D3 的贡献按零处理。局部 XOR 的所有输入偏移都是 0。连续读的有效范围见 [visit_shifted_sum 在哪段连续取数][#21]。"
+    },
+    {
+      "title": "visit_shifted_sum 在哪段连续取数",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^  const size_t interior_end = min\\(size, end\\);$",
+      "description": "## visit_shifted_sum 在哪段连续取数\n\n**位置** `ErasureCodeTsxLrc.cc` → `visit_shifted_sum()` → 划分地址区间\n\n`begin/end` 限定本次要生成的目标区间。`interior_begin` 至少是最大输入移位，再往前会遇到负的源偏移。`interior_end` 最多为数据片长，再往后一些源偏移可能超出片尾。片内段同时处理四个连续符号，边缘按每份输入的合法范围取数。\n\n例如 `k=8`、片长 4096 B，生成完整 G+ 时目标是 `[0,4320)`，连续取数的部分是 `[224,4096)`。每个归约结果由 `store` 回调决定写到哪里。输入地址关系见 [ShiftedInput.offset 怎样用于取数][#20]。"
+    },
+    {
+      "title": "pivot 和 distance 以哪份 G 为准",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^  const size_t pivot = layout\\.parity_shift\\(input_id, first\\) \\* shift_bytes;$",
+      "description": "## pivot 和 distance 以哪份 G 为准\n\n**位置** `ErasureCodeTsxLrc.cc` → `recover_same_group_pair()` → 对齐两块缺片\n\n`pivot` 是用来初始化缺片 A 的 G 中的起始字节偏移。代码先把在这份 G 中移位较小的缺片放到 `first`。`distance` 是另一片与它的移位差，控制已经恢复的 B 要异或到 A 的哪个后续位置。\n\n例如 `k=8`，D2、D3 缺失并选中 G− 与 L0。D3 在 G− 偏移 128 B，D2 偏移 160 B，所以 `first=3`、`second=2`，`pivot=128`、`distance=32`。因此 D3 的输出 A 从 G− 偏移 128 B 开始拷贝，恢复的 D2 符号反馈到 A 后一符号。"
+    },
+    {
+      "title": "Contribution 记录同一符号的写入去向",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^    const ptrdiff_t to_c = \\(last \\- id\\) \\* ptrdiff_t\\(shift_bytes\\);$",
+      "description": "## Contribution 记录同一符号的写入去向\n\n**位置** `ErasureCodeTsxLrc.cc` → `recover_three_data()` → `Contribution`\n\n每份幸存数据一条记录。`data` 是源地址，`to_a/to_c` 是源符号相对 A、C 两个目标的有符号字节偏移，`in_group` 决定是否同位置更新 B。`inside_begin/inside_end` 划出两个移位目标都在片内的源区间。\n\n例如 `k=8`，D0、D1、D2 缺失，数据片长为 `B`。D3 的 `to_a=96`、`to_c=-32`，`in_group=true`，两个目标都可写的源区间是 `[32,B−96)`，以字节计。读一次 `D3[5]` 后更新 `A[8]`、`B[5]`、`C[4]`。"
+    },
+    {
+      "title": "copied_a、copied_c 和 solved 各记什么",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^  size_t copied_c = 0;$",
+      "description": "## copied_a、copied_c 和 solved 各记什么\n\n**位置** `ErasureCodeTsxLrc.cc` → `recover_three_data()` → 窗口进度\n\n`copied_a/copied_c` 记录 A、C 已经由校验初始化的前缀长度，为已知项代入和后续反馈预留可写范围。`solved` 记录三份输出已经恢复成最终数据的前缀长度。下一次复制从旧的 `copied_a/copied_c` 继续，所以先前的 XOR 贡献会保留。\n\n例如 `k=8`、D0、D1、D2 缺失且数据片很长。首个输入窗末尾 `end=512`，`plus_shift=0`、`minus_shift=160`。本轮复制完后 `copied_a=736`、`copied_c=576`，但 `solved` 仍为 0，等待后窗的贡献。见 [ready 怎样确定可以消元的前缀][#25]。"
+    },
+    {
+      "title": "ready 怎样确定可以消元的前缀",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^    const size_t ready = end == size \\? size :$",
+      "description": "## ready 怎样确定可以消元的前缀\n\n**位置** `ErasureCodeTsxLrc.cc` → `recover_three_data()` → 开始消元前\n\n输入处理到 `end` 后，下一窗最早可以更新 A 或 C 的 `end−lookahead`。`lookahead` 取两端校验对齐偏移的较大值。因此普通一轮只消元到这个位置之前的完整窗，将 `solved` 更新为 `ready`。最后一个输入窗结束后，剩余位置都可以求解。\n\n例如 `k=8`、D0、D1、D2 缺失。`lookahead=160 B`，因为输入 `D7[16]` 仍会更新上一窗的 `C[11]`。`end=512` 时，安全上界 352 B 不够一整个 512 B 窗，`ready=0`。`end=1024` 时，上界为 864 B，就能消元前 512 B。写入的进度见 [copied_a、copied_c 和 solved 各记什么][#24]。"
+    },
+    {
+      "title": "write_global_edges 补齐新校验的首尾",
+      "file": "ErasureCodeTsxLrc.cc",
+      "pattern": "^void write_global_edges\\(Layout layout, int id, int pivot, size_t size,$",
+      "description": "## write_global_edges 补齐新校验的首尾\n\n**位置** `ErasureCodeTsxLrc.cc` → `write_global_edges()`\n\n单数据片与一份 G 同时重建时，`recover_single_and_global` 会先写出这块数据所覆盖的校验区间。`write_global_edges` 用各数据片的移位把新 G 其余的头尾算出来。`first` 是该数据片在新 G 中的字节移位，需补的是 `[0,first)` 和 `[first+size,完整校验长)`。\n\n例如这一轮用 G+ 恢复 D0 并重建 G−，`k=8` 时 D0 在 G− 中的 `first=224 B`。求解循环已写 `[224,size+224)`，这里只需写 G− 的前 224 B。调用点见 [单数据片与缺失的 G 一起生成][FastTT-LRC 实现细节#74]。"
+    }
+  ]
+}

@@ -2,10 +2,11 @@
 # In-memory TSX-LRC checks and timing.
 set -euo pipefail
 paper_chunk_kib=2048
-default_mode=fasttt-redis
+default_mode=fasttt
 if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
   echo "Usage: bash coding_benchmark_lrc.sh [chunk-KiB=$paper_chunk_kib] [iterations-per-case=2000] [fasttt|fasttt-redis]"
-  echo "Tests fixed 8+2+2. Default mode is $default_mode, using loopback REDIS_PORT (default 6379)."
+  echo "Tests fixed 8+2+2. Default mode is $default_mode (in-memory tails)."
+  echo "Explicit fasttt-redis uses loopback REDIS_PORT (default 6379)."
   echo "Paper experiments use 2 MiB per shard. Other sizes are for development checks."
   exit 0
 fi
@@ -20,7 +21,7 @@ chunk=${1:-$paper_chunk_kib}; iterations=${2:-2000}; mode=${3:-$default_mode}
 (( iterations <= 2147483647 / (8*chunk) )) || { echo "Benchmark KiB counter would overflow" >&2; exit 2; }
 tsx=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ceph=$(cd "$tsx/../../.." && pwd)
-bench=${BUILD_DIR:-$ceph/build}/bin/ceph_erasure_code_benchmark
+bench=${BUILD_DIR:-$ceph/build}/bin/ceph_erasure_code_benchmark_tsx
 plugins=${PLUGIN_DIR:-${INSTALL_PREFIX:-/usr/local}/lib/ceph/erasure-code}
 test -x "$bench" || { echo "Run bash recmake.sh first" >&2; exit 1; }
 cpu=${CPU:-$(awk '/Cpus_allowed_list/ {split($2,a,/[,-]/); print a[1]}' /proc/self/status)}
