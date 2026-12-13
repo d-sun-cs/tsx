@@ -13,16 +13,16 @@
 
 | 导览 | 编码 | 解码 |
 | --- | --- | --- |
-| [核心流程](../.tours/fasttt-lrc.tour) | 第 1～5 步，从 `encode`、基类切片到一趟写出四份校验。 | 第 6～16 步，从读前选片到局部与联合求解，再核对结果。 |
-| [实现细节](../.tours/fasttt-lrc-details.tour) | 第 1～27 步，从脚本配置和初始化到缓冲准备、窗口算法、Redis 尾部和编码返回。第 11 步发起 `encode`，第 16 步解释 `WriteLocals`。 | 第 28～40 步跟读前规划，第 41～64 步跟解码和逐字节校验，第 65～73 步看三片联合恢复，第 74～79 步看恢复数据时重建 G，第 80 步看只重建 G+ 和 G−。 |
+| [核心流程](../.tours/fasttt-lrc.tour) | 第 1～5 步，从 `encode`、基类切片到一趟写出四份校验。 | 第 6～18 步，从三层过滤到局部 XOR、两片到四片的联合恢复，再核对结果。 |
+| [实现细节](../.tours/fasttt-lrc-details.tour) | 第 1～27 步，从脚本配置和初始化到缓冲准备、窗口算法、Redis 尾部和编码返回。第 7 步发起 `encode`，第 16 步解释 `WriteLocals`。 | 第 28～40 步跟读前过滤和选片，第 41～64 步跟解码和逐字节核对，第 65～73 步看三片内核，第 74～79 步看四片擦除的两条路径，第 80～86 步看重建 G。 |
 
-核心流程和实现细节都以两次缺片请求为主线。第一轮恢复 `D2`，读 `D0、D1、D3、L0`。核心第 7～9 步、细节第 28～43 步跟这次调用里的 `want`、可用片号、选片结果和解码缓冲。第二轮恢复同组的 `D0、D1`，读 `D2..D7、L0、G+`。细节版随后从同一个解码入口看三缺片以及恢复数据时重建全局校验的例子。
+两条流程都先看单缺 D2，再看同组缺 D0、D1。后面的混合用例对照两条路径。缺 D0、D1、D2、D4 时，先由 L1 补 D4，再联合修复三片。缺 D0、D1、D4、D5 时，四份校验按片号映射，由一个联合内核恢复。
 
 ### 读调用路径
 
 路径从 benchmark 的 `main()` 沿 `ErasureCodeBench::run()` 进入本轮的 `encode()` 或 `decode()`。`↳` 表示调用继续到了另一个源码文件。阶段名带缺片号时，表示这一步正在看哪次修复请求。选片返回后，路径会回到 benchmark 的 `decode_once()`，再沿基类 `decode()` 进入实际修复。
 
-数据结构步骤同时标出**首次用到**和**定义位置**。例如 `RepairStep` 在读前选片的 `make_repair_plan()` 中创建，定义在 `ErasureCodeTsxLrc.h` 的 `ErasureCodeTsxLrc` 类里。正文中的链接可以跳到标明的步骤。临时查其他符号可用 VS Code 的 **Peek Definition**，或用 **Go to Definition** 后 **Go Back**。[CodeTour 导览内与跨导览跳转](https://github.com/microsoft/codetour/blob/main/README.md#tour-references)
+数据结构步骤同时标出**首次用到**和**定义位置**。例如 `Recovery` 在 `_minimum_to_decode()` 中创建，定义在 `ErasureCodeTsxLrc.cc` 的匿名命名空间。正文中的链接可以跳到标明的步骤。临时查其他符号可用 VS Code 的 **Peek Definition**，或用 **Go to Definition** 后 **Go Back**。[CodeTour 导览内与跨导览跳转](https://github.com/microsoft/codetour/blob/main/README.md#tour-references)
 
 [设计说明](fasttt-lrc-design.md)适合快速回顾布局和接口，[开发交接](agent/fasttt-handoff.md)保存构建和实验命令。
 
@@ -34,8 +34,9 @@
 | --- | --- |
 | 1～8 | 校验按窗写入。第 2 步算出 `add_window()` 的三个返回成员，第 3 步看 G− 反向扩展，第 4 步看首写和 XOR。 |
 | 9～14 | 分片尺寸、移位单位、全局校验内存和 Redis 裁剪。 |
-| 15～19 | 层成员、修复步骤、方程矩阵、预读集合和有效片。 |
+| 15～19 | 局部组边界、`Recovery` 成员、单缺片判定、外部读集与有效片。 |
 | 20～26 | 取数和代入地址、缺片映射、解码进度以及新校验的边缘。 |
+| 27～28 | 四片内核中第二个局部输出槽的来源和反馈偏移。 |
 
 ## 更新导览
 

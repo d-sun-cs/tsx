@@ -21,28 +21,7 @@ public:
                     std::map<int, ceph::bufferlist>* decoded) override;
 
 private:
-  struct Layer {
-    std::vector<int> data;
-    std::vector<int> coding;
-  };
-  struct RepairStep {
-    unsigned int layer;
-    std::set<int> helpers;
-    std::set<int> targets;
-    std::vector<int> equations;
-  };
-  struct RepairPlan {
-    std::set<int> inputs;
-    std::vector<RepairStep> steps;
-  };
-
-  std::vector<Layer> layers;
   int data_chunks = 8;
   int redis_port = 0;
-  void layers_init();
-  int make_repair_plan(const std::set<int>& want,
-                       const std::set<int>& available,
-                       RepairPlan* plan) const;
-  bool valid_ids(const std::set<int>& ids) const;
 };
 #endif

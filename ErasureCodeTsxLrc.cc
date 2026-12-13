@@ -8,7 +8,6 @@
 #include <cstring>
 #include <limits>
 #include <memory>
-#include <numeric>
 #include <span>
 #include <hiredis/hiredis.h>
 #include <immintrin.h>
@@ -23,12 +22,12 @@ constexpr unsigned shift_bytes = 32;
 static_assert(shift_bytes == sizeof(__m256i));
 constexpr size_t window_bytes = 16 * shift_bytes;
 
-using Polynomial = uint64_t;
-constexpr int max_data_chunks = (numeric_limits<Polynomial>::digits + 1) / 2;
+constexpr int max_data_chunks = 32;
 struct Layout {
   int k;
 
   int group_size() const { return k / 2; }
+  int group_begin(int group) const { return group * group_size(); }
   int group_of(int data) const { return data < group_size() ? 0 : 1; }
   int local_id(int group) const { return k + 2 + group; }
   bool is_global(int id) const { return id == k || id == k + 1; }
@@ -210,15 +209,29 @@ void visit_shifted_sum(span<const ShiftedInput> inputs, size_t size,
   visit_edge(i, end);
 }
 
-void write_local(int target, const set<int>& helpers, unsigned size,
+template<typename Visit>
+void for_local_inputs(Layout layout, int group, int target, Visit visit)
+{
+  for (int id = layout.group_begin(group); id < layout.group_begin(group + 1); ++id) {
+    if (id != target) {
+      visit(id);
+    }
+  }
+  const int parity = layout.local_id(group);
+  if (parity != target) {
+    visit(parity);
+  }
+}
+
+void write_local(Layout layout, int group, int target, unsigned size,
                  map<int, bufferlist>& work)
 {
   char* output = work.at(target).c_str();
   array<ShiftedInput, max_data_chunks / 2> inputs;
   unsigned index = 0;
-  for (int id : helpers) {
+  for_local_inputs(layout, group, target, [&](int id) {
     inputs[index++] = {work.at(id).c_str(), 0};
-  }
+  });
   if (index != 4) {
     visit_shifted_sum(span(inputs.data(), index), size, 0, size,
                       [output](size_t i, __m256i value) { store_symbol(output + i, value); });
@@ -339,75 +352,110 @@ void write_parities(Layout layout, unsigned size, map<int, bufferlist>& work)
   }
 }
 
-using Matrix = array<array<Polynomial, 3>, 3>;
+struct Recovery {
+  array<int, 2> local_targets{-1, -1};
+  vector<int> missing_data;
+  vector<int> parity_ids;  // Aligned with missing_data in ascending data ID order.
+  set<int> global_targets;
 
-unsigned first_term(Polynomial p)
+  bool uses_global() const { return !missing_data.empty() || !global_targets.empty(); }
+};
+
+bool valid_ids(Layout layout, const set<int>& ids)
 {
-  return __builtin_ctzll(p);
+  return ids.empty() || (*ids.begin() >= 0 && *ids.rbegin() < layout.k + 4);
 }
 
-Polynomial multiply(Polynomial a, Polynomial b)
+int local_erasure(Layout layout, int group, const set<int>& available)
 {
-  Polynomial product = 0;
-  for (; b; b &= b - 1) {
-    product ^= a << first_term(b);
-  }
-  return product;
-}
-
-Polynomial determinant(const Matrix& matrix, unsigned count)
-{
-  array<unsigned, 3> columns{0, 1, 2};
-  Polynomial result = 0;
-  do {
-    Polynomial term = 1;
-    for (unsigned row = 0; row < count; ++row) {
-      term = multiply(term, matrix[row][columns[row]]);
+  const int parity = layout.local_id(group);
+  int target = available.contains(parity) ? -1 : parity;
+  for (int id = layout.group_begin(group); id < layout.group_begin(group + 1); ++id) {
+    if (!available.contains(id)) {
+      if (target >= 0) {
+        return -1;  // At least two missing shards in this group.
+      }
+      target = id;
     }
-    result ^= term;
-  } while (next_permutation(columns.begin(), columns.begin() + count));
-  return result;
+  }
+  return target;
 }
 
-Matrix make_matrix(Layout layout, const vector<int>& equations, const vector<int>& missing)
+int filter_erasures(Layout layout, const set<int>& want, const set<int>& available,
+                    Recovery& recovery)
 {
-  Matrix matrix{};
-  for (unsigned row = 0; row < equations.size(); ++row) {
-    for (unsigned col = 0; col < missing.size(); ++col) {
-      const int shift = layout.parity_shift(equations[row], missing[col]);
-      if (shift >= 0) {
-        matrix[row][col] = Polynomial{1} << shift;
+  if (!valid_ids(layout, want) || !valid_ids(layout, available)) {
+    return -EINVAL;
+  }
+
+  for (int group = 0; group < 2; ++group) {
+    const int target = local_erasure(layout, group, available);
+    if (target >= 0 && (target < layout.k || want.contains(target))) {
+      recovery.local_targets[group] = target;
+    }
+  }
+  const auto known_after_locals = [&](int id) {
+    return available.contains(id) || id == recovery.local_targets[0] ||
+           id == recovery.local_targets[1];
+  };
+  if (all_of(want.begin(), want.end(), known_after_locals)) {
+    for (int& target : recovery.local_targets) {
+      if (!want.contains(target)) {
+        target = -1;
       }
     }
+    return 0;
   }
-  return matrix;
-}
 
-vector<int> choose_equations(Layout layout, const set<int>& known, const vector<int>& missing)
-{
-  const array<int, 4> parity_ids{layout.local_id(0), layout.local_id(1), layout.k, layout.k + 1};
-  unsigned available = 0;
-  for (unsigned i = 0; i < parity_ids.size(); ++i) {
-    if (known.count(parity_ids[i])) {
-      available |= 1u << i;
+  auto& missing = recovery.missing_data;
+  for (int id = 0; id < layout.k; ++id) {
+    if (!known_after_locals(id)) {
+      missing.push_back(id);
     }
   }
-  for (unsigned mask = 1; mask < (1u << parity_ids.size()); ++mask) {
-    if ((mask & available) != mask ||
-        static_cast<size_t>(__builtin_popcount(mask)) != missing.size()) {
-      continue;
+
+  const int plus = layout.k, minus = layout.k + 1;
+  const bool have_plus = available.contains(plus), have_minus = available.contains(minus);
+  for (int id : {plus, minus}) {
+    if (want.contains(id) && !available.contains(id)) {
+      recovery.global_targets.insert(id);
     }
-    vector<int> equations;
-    for (unsigned i = 0; i < parity_ids.size(); ++i) {
-      if (mask & (1u << i)) {
-        equations.push_back(parity_ids[i]);
+  }
+  if (missing.empty()) {
+    return 0;
+  }
+
+  auto& parity_ids = recovery.parity_ids;
+  const int local = layout.local_id(layout.group_of(missing[missing.size() / 2]));
+  switch (missing.size()) {
+    case 1:
+      // A usable local check would already have recovered this shard.
+      if (have_plus || have_minus) {
+        parity_ids = {have_plus ? plus : minus};
       }
-    }
-    if (determinant(make_matrix(layout, equations, missing), missing.size())) {
-      return equations;
-    }
+      break;
+    case 2:
+      if (layout.group_of(missing.front()) == layout.group_of(missing.back()) &&
+          available.contains(local) && (have_plus || have_minus)) {
+        parity_ids = have_plus ? vector<int>{plus, local} : vector<int>{local, minus};
+      } else if (have_plus && have_minus) {
+        parity_ids = {plus, minus};
+      }
+      break;
+    case 3:
+      if (have_plus && have_minus && available.contains(local)) {
+        parity_ids = {plus, local, minus};
+      }
+      break;
+    case 4:
+      if (have_plus && have_minus && layout.group_of(missing[1]) == 0 &&
+          layout.group_of(missing[2]) == 1 && available.contains(layout.local_id(0)) &&
+          available.contains(layout.local_id(1))) {
+        parity_ids = {plus, layout.local_id(0), layout.local_id(1), minus};
+      }
+      break;
   }
-  return {};
+  return parity_ids.empty() ? -EIO : 0;
 }
 
 struct ParityInput {
@@ -654,23 +702,28 @@ void recover_pair_with_both_globals(Layout layout, const ParityInput& forward,
   });
 }
 
-void recover_three_data(Layout layout, const ParityInput& forward, const char* local,
-                        const ParityInput& reverse,
-                        const vector<pair<int, const char*>>& known_data,
-                        const vector<int>& missing, size_t size,
-                        map<int, bufferlist>& work)
+template<bool TwoLocals>
+void recover_mapped_data(Layout layout, const ParityInput& forward, const char* local,
+                         const char* second_local, const ParityInput& reverse,
+                         const vector<pair<int, const char*>>& known_data,
+                         const vector<int>& missing, size_t size,
+                         map<int, bufferlist>& work)
 {
-  // The sorted missing IDs map to G+, the middle shard's local check, and G-.
-  const int first = missing[0], middle = missing[1], last = missing[2];
+  // G+ and G- map to the outermost IDs. The inner slots use their local checks.
+  const int first = missing.front(), middle = missing[1], last = missing.back();
+  const int second_middle = TwoLocals ? missing[2] : middle;
   const size_t plus_shift = layout.parity_shift(layout.k, first) * shift_bytes;
   const size_t minus_shift = layout.parity_shift(layout.k + 1, last) * shift_bytes;
   const size_t tail = layout.tail_size();
   const size_t distance = (last - first) * shift_bytes;
   const size_t middle_to_a = (middle - first) * shift_bytes;
   const size_t middle_to_c = (last - middle) * shift_bytes;
+  const size_t second_to_a = (second_middle - first) * shift_bytes;
+  const size_t second_to_c = (last - second_middle) * shift_bytes;
   char* a = work.at(first).c_str();
   char* b = work.at(middle).c_str();
   char* c = work.at(last).c_str();
+  char* b2 = TwoLocals ? work.at(second_middle).c_str() : nullptr;
   const int group = layout.group_of(middle);
   const bool local_has_first = layout.group_of(first) == group;
   const bool local_has_last = layout.group_of(last) == group;
@@ -708,6 +761,8 @@ void recover_three_data(Layout layout, const ParityInput& forward, const char* l
         }
         if constexpr (InGroup) {
           xor_symbol(b + t, value);
+        } else if constexpr (TwoLocals) {
+          xor_symbol(b2 + t, value);
         }
         if (!CheckEdges || to_c < size) {
           xor_symbol(c + to_c, value);
@@ -742,6 +797,16 @@ void recover_three_data(Layout layout, const ParityInput& forward, const char* l
       if (!CheckEdges || t + middle_to_c < size) {
         xor_symbol(c + t + middle_to_c, value_b);
       }
+      if constexpr (TwoLocals) {
+        const auto value_b2 = _mm256_xor_si256(load_symbol(b2 + t), value_c);
+        store_symbol(b2 + t, value_b2);
+        if (!CheckEdges || t + second_to_a < size) {
+          xor_symbol(a + t + second_to_a, value_b2);
+        }
+        if (!CheckEdges || t + second_to_c < size) {
+          xor_symbol(c + t + second_to_c, value_b2);
+        }
+      }
     }
   };
 
@@ -757,6 +822,9 @@ void recover_three_data(Layout layout, const ParityInput& forward, const char* l
     const size_t copy_c_end = min(end + tail - minus_shift, size);
     forward.copy_window(a + copied_a, plus_shift + copied_a, copy_a_end - copied_a);
     memcpy(b + begin, local + begin, end - begin);
+    if constexpr (TwoLocals) {
+      memcpy(b2 + begin, second_local + begin, end - begin);
+    }
     reverse.copy_window(c + copied_c, minus_shift + copied_c, copy_c_end - copied_c);
     copied_a = copy_a_end;
     copied_c = copy_c_end;
@@ -780,32 +848,25 @@ void recover_three_data(Layout layout, const ParityInput& forward, const char* l
   }
 }
 
-int recover_fasttt(Layout layout, const vector<int>& equations, const set<int>& helpers,
-                   const set<int>& targets, unsigned size,
+int recover_fasttt(Layout layout, const Recovery& recovery, unsigned size,
                    map<int, bufferlist>& work, RedisTails& tails)
 {
-  vector<int> missing;
-  for (int id : targets) {
-    if (id < layout.k) {
-      missing.push_back(id);
-    }
-  }
+  const auto& missing = recovery.missing_data;
+  const auto& parity_ids = recovery.parity_ids;
   const auto count = missing.size();
   if (!count) {
-    if (targets.count(layout.k) && targets.count(layout.k + 1)) {
+    if (recovery.global_targets.size() == 2) {
       write_parities<false>(layout, size, work);
-      return 0;
-    }
-    for (int id : targets) {
-      if (layout.is_global(id)) {
+    } else {
+      for (int id : recovery.global_targets) {
         write_global(layout, id, size, work);
       }
     }
     return 0;
   }
-  array<ParityInput, 3> parities;
-  for (unsigned row = 0; row < count; ++row) {
-    const int parity = equations[row];
+  array<ParityInput, 4> parities;
+  for (size_t row = 0; row < count; ++row) {
+    const int parity = parity_ids[row];
     auto& input = parities[row];
     input.main = work.at(parity).c_str();
     input.main_size = layout.shard_size(parity, size);
@@ -818,59 +879,56 @@ int recover_fasttt(Layout layout, const vector<int>& equations, const set<int>& 
     }
   }
   vector<pair<int, const char*>> known_data;
-  for (int id : helpers) {
-    if (id < layout.k) {
+  for (int id = 0; id < layout.k; ++id) {
+    if (!binary_search(missing.begin(), missing.end(), id)) {
       known_data.emplace_back(id, work.at(id).c_str());
     }
   }
-  if (count == 1 && targets.size() == 2 && layout.is_global(equations.front())) {
-    recover_single_and_global(layout, missing.front(), equations.front(), size,
-                              parities.front(), known_data, work);
-    return 0;
-  }
-  if (count == 1 && targets.size() == count) {
-    // The selected equation contains the missing shard.
-    const int shift = layout.parity_shift(equations.front(), missing.front());
+  if (count == 1) {
+    const int parity = parity_ids.front();
+    if (!recovery.global_targets.empty()) {
+      recover_single_and_global(layout, missing.front(), parity, size,
+                                parities.front(), known_data, work);
+      return 0;
+    }
+    const int shift = layout.parity_shift(parity, missing.front());
     vector<ShiftedInput> residual_inputs;
     for (const auto& [id, data] : known_data) {
-      const int input_shift = layout.parity_shift(equations.front(), id);
-      if (input_shift >= 0) {
-        residual_inputs.push_back({data, size_t(input_shift) * shift_bytes});
-      }
+      const int input_shift = layout.parity_shift(parity, id);
+      residual_inputs.push_back({data, size_t(input_shift) * shift_bytes});
     }
     recover_single(parities.front(), residual_inputs, size,
                    size_t(shift) * shift_bytes, work.at(missing.front()).c_str());
     return 0;
   }
-  if (count == 2 && !layout.is_global(equations[0]) &&
-      layout.is_global(equations[1]) && layout.group_of(missing[0]) == layout.group_of(missing[1])) {
-    const int input_id = equations[1];
+  if (count == 2) {
+    if (layout.is_global(parity_ids[0]) && layout.is_global(parity_ids[1])) {
+      recover_pair_with_both_globals(layout, parities[0], parities[1],
+                                     known_data, missing, size, work);
+      return 0;
+    }
+    const size_t global = layout.is_global(parity_ids[0]) ? 0 : 1;
+    const int input_id = parity_ids[global];
     const int output_id = input_id == layout.k ? layout.k + 1 : layout.k;
-    if (targets.count(output_id)) {
-      recover_same_group_pair<true>(layout, input_id, output_id, parities[1], parities[0].main,
+    const auto& global_input = parities[global];
+    const char* local_input = parities[1 - global].main;
+    if (recovery.global_targets.contains(output_id)) {
+      recover_same_group_pair<true>(layout, input_id, output_id, global_input, local_input,
                                    known_data, missing, size, work);
     } else {
-      recover_same_group_pair<false>(layout, input_id, output_id, parities[1], parities[0].main,
+      recover_same_group_pair<false>(layout, input_id, output_id, global_input, local_input,
                                     known_data, missing, size, work);
     }
     return 0;
   }
-  if (count >= 2 && equations[count - 2] == layout.k && equations.back() == layout.k + 1) {
-    if (count == 3) {
-      recover_three_data(layout, parities[1], parities[0].main, parities[2],
-                         known_data, missing, size, work);
-    } else {
-      recover_pair_with_both_globals(layout, parities[0], parities[1],
-                                    known_data, missing, size, work);
-    }
-    return 0;
+  if (count == 3) {
+    recover_mapped_data<false>(layout, parities[0], parities[1].main, nullptr,
+                               parities[2], known_data, missing, size, work);
+  } else {
+    recover_mapped_data<true>(layout, parities[0], parities[1].main, parities[2].main,
+                              parities[3], known_data, missing, size, work);
   }
-  return -EIO;
-}
-
-bool contains(const set<int>& available, const set<int>& want)
-{
-  return includes(available.begin(), available.end(), want.begin(), want.end());
+  return 0;
 }
 set<int> ids_of(const map<int, bufferlist>& chunks)
 {
@@ -921,21 +979,7 @@ int ErasureCodeTsxLrc::init(ErasureCodeProfile& profile, ostream* ss)
     *ss << "redis-port requires mode=fasttt-redis";
     return -EINVAL;
   }
-  layers_init();
   return ErasureCode::init(profile, ss);
-}
-
-void ErasureCodeTsxLrc::layers_init()
-{
-  const Layout layout{data_chunks};
-  vector<int> data(layout.k);
-  iota(data.begin(), data.end(), 0);
-  const auto middle = data.begin() + layout.group_size();
-  layers = {
-    {data, {layout.k, layout.k + 1}},
-    {{data.begin(), middle}, {layout.local_id(0)}},
-    {{middle, data.end()}, {layout.local_id(1)}},
-  };
 }
 
 unsigned int ErasureCodeTsxLrc::get_chunk_size(unsigned int object_size) const
@@ -945,105 +989,37 @@ unsigned int ErasureCodeTsxLrc::get_chunk_size(unsigned int object_size) const
   return max<uint64_t>(1, stripes) * shift_bytes;
 }
 
-bool ErasureCodeTsxLrc::valid_ids(const set<int>& ids) const
-{
-  return ids.empty() || (*ids.begin() >= 0 && static_cast<unsigned>(*ids.rbegin()) < get_chunk_count());
-}
-
-int ErasureCodeTsxLrc::make_repair_plan(const set<int>& want,
-                                      const set<int>& available,
-                                      RepairPlan* plan) const
-{
-  *plan = {};
-  if (!valid_ids(want) || !valid_ids(available)) {
-    return -EINVAL;
-  }
-  const Layout layout{data_chunks};
-  set<int> known = available;
-  vector<RepairStep> candidates;
-  while (!contains(known, want)) {
-    bool progress = false;
-    for (int i = static_cast<int>(layers.size()) - 1; i >= 0; --i) {
-      RepairStep step{static_cast<unsigned int>(i), {}, {}, {}};
-      const auto& layer = layers[i];
-      if (i == 0) {
-        vector<int> missing;
-        for (int id : layer.data) {
-          if (known.count(id)) {
-            step.helpers.insert(id);
-          } else {
-            missing.push_back(id);
-          }
-        }
-        if (!missing.empty()) {
-          if (missing.size() > 3) {
-            continue;
-          }
-          step.equations = choose_equations(layout, known, missing);
-          if (step.equations.empty()) {
-            continue;
-          }
-          step.helpers.insert(step.equations.begin(), step.equations.end());
-          step.targets.insert(missing.begin(), missing.end());
-        }
-        for (int id : layer.coding) {
-          if (want.count(id) && !known.count(id)) {
-            step.targets.insert(id);
-          }
-        }
-        if (step.targets.empty()) {
-          continue;
-        }
-      } else {
-        for (int id : layer.data) {
-          (known.count(id) ? step.helpers : step.targets).insert(id);
-        }
-        const int parity = layer.coding.front();
-        (known.count(parity) ? step.helpers : step.targets).insert(parity);
-        if (step.targets.size() != 1) {
-          continue;
-        }
-      }
-      candidates.push_back(step);
-      known.insert(step.targets.begin(), step.targets.end());
-      progress = true;
-      if (contains(known, want)) {
-        break;
-      }
-    }
-    if (!progress) {
-      return -EIO;
-    }
-  }
-  set<int> needed = want;
-  for (auto i = candidates.rbegin(); i != candidates.rend(); ++i) {
-    bool used = any_of(i->targets.begin(), i->targets.end(),
-                       [&](int id) { return needed.count(id); });
-    if (!used) {
-      continue;
-    }
-    plan->steps.push_back(*i);
-    for (int id : i->targets) {
-      needed.erase(id);
-    }
-    needed.insert(i->helpers.begin(), i->helpers.end());
-  }
-  reverse(plan->steps.begin(), plan->steps.end());
-  plan->inputs = std::move(needed);
-  return 0;
-}
-
 int ErasureCodeTsxLrc::_minimum_to_decode(const set<int>& want,
                                          const set<int>& available,
                                          set<int>* minimum)
 {
   minimum->clear();
-  RepairPlan plan;
-  int r = make_repair_plan(want, available, &plan);
-  if (!r) {
-    *minimum = std::move(plan.inputs);
+  const Layout layout{data_chunks};
+  Recovery recovery;
+  const int r = filter_erasures(layout, want, available, recovery);
+  if (r) {
+    return r;
   }
-  return r;
+  for (int id : want) {
+    if (available.contains(id)) {
+      minimum->insert(id);
+    }
+  }
+  for (int group = 0; group < 2; ++group) {
+    const int target = recovery.local_targets[group];
+    if (target >= 0) {
+      for_local_inputs(layout, group, target, [&](int id) { minimum->insert(id); });
+    }
+  }
+  if (recovery.uses_global()) {
+    for (int id : available) {
+      if (id < layout.k) {
+        minimum->insert(id);
+      }
+    }
+    minimum->insert(recovery.parity_ids.begin(), recovery.parity_ids.end());
+  }
+  return 0;
 }
 
 int ErasureCodeTsxLrc::encode_chunks(const set<int>&,
@@ -1065,16 +1041,16 @@ int ErasureCodeTsxLrc::decode_chunks(const set<int>& want,
     decoded->clear();
     return error;
   };
+  const Layout layout{data_chunks};
   set<int> known = ids_of(chunks);
-  RepairPlan plan;
-  int r = make_repair_plan(want, known, &plan);
+  Recovery recovery;
+  int r = filter_erasures(layout, want, known, recovery);
   if (r) {
     return fail(r);
   }
   if (chunks.empty()) {
     return fail(-EINVAL);
   }
-  const Layout layout{data_chunks};
   const auto& first = *chunks.begin();
   const auto prepared_size = first.second.length();
   const bool inline_tails = !redis_port;
@@ -1094,38 +1070,50 @@ int ErasureCodeTsxLrc::decode_chunks(const set<int>& want,
       return fail(-EINVAL);
     }
   }
-  // ErasureCode::_decode supplies work buffers for all shard IDs.
-  RedisTails tails(redis_port, layout);
-  set<int> rebuilt_globals;
-  for (const auto& step : plan.steps) {
-    for (int id : step.targets) {
-      auto& output = decoded->at(id);
-      const auto length = expected_length(id);
-      if (output.length() != length) {
-        output.clear();
-        output.push_back(buffer::create_aligned(length, shift_bytes));
+  const auto prepare_output = [&](int id) {
+    auto& output = decoded->at(id);
+    if (output.length() != size) {
+      output.clear();
+      output.push_back(buffer::create_aligned(size, shift_bytes));
+    }
+  };
+  const auto repair_local = [&](int group, int target) {
+    prepare_output(target);
+    write_local(layout, group, target, size, *decoded);
+    known.insert(target);
+  };
+
+  for (int group = 0; group < 2; ++group) {
+    const int target = recovery.local_targets[group];
+    if (target >= 0) {
+      repair_local(group, target);
+    }
+  }
+
+  if (recovery.uses_global()) {
+    for (int id : recovery.missing_data) {
+      prepare_output(id);
+    }
+    RedisTails tails(redis_port, layout);
+    r = recover_fasttt(layout, recovery, size, *decoded, tails);
+    if (r) {
+      return fail(r);
+    }
+    known.insert(recovery.missing_data.begin(), recovery.missing_data.end());
+    known.insert(recovery.global_targets.begin(), recovery.global_targets.end());
+    // Data restored by the global step may be needed to rebuild a local check.
+    for (int group = 0; group < 2; ++group) {
+      const int parity = layout.local_id(group);
+      if (want.contains(parity) && !known.contains(parity)) {
+        repair_local(group, parity);
       }
     }
-    if (step.layer == 0) {
-      r = recover_fasttt(layout, step.equations, step.helpers, step.targets, size, *decoded, tails);
+    if (tails.enabled()) {
+      r = tails.store(recovery.global_targets, size, *decoded);
       if (r) {
         return fail(r);
       }
-      if (tails.enabled()) {
-        for (int id : step.targets) {
-          if (layout.is_global(id)) {
-            rebuilt_globals.insert(id);
-          }
-        }
-      }
-    } else {
-      write_local(*step.targets.begin(), step.helpers, size, *decoded);
     }
-    known.insert(step.targets.begin(), step.targets.end());
-  }
-  r = tails.store(rebuilt_globals, size, *decoded);
-  if (r) {
-    return fail(r);
   }
   for (auto i = decoded->begin(); i != decoded->end();) {
     if (known.count(i->first)) {

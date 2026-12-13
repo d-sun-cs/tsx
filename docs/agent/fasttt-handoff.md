@@ -1,6 +1,6 @@
 # FastTT / TSX 开发交接
 
-修订 **r72**，2026-12-11，Asia/Shanghai。本文件用于新agent准确继续开发，保存当前状态及必要依据；人读实现说明在 `docs/fasttt-lrc-design.md`。不需要旧聊天才能理解下面的目标、约束和下一步。
+修订 **r75**，2026-12-13，Asia/Shanghai。本文件用于新agent准确继续开发，保存当前状态及必要依据；人读实现说明在 `docs/fasttt-lrc-design.md`。不需要旧聊天才能理解下面的目标、约束和下一步。
 
 ## 0. 当前快照
 
@@ -8,12 +8,12 @@
 | --- | --- |
 | 毕业论文主线 | 第一部分是 FastTT 本体，第二部分优先评估 M1 的双组四缺片流式修复，M2 多线程保留为备选。见第1、5节 |
 | Ceph基线 | 官方 `v18.2.7@6b0e988052ec84cf2d4a54ff9bbbc5e720b621ad`，detached。父树只改 `src/erasure-code/CMakeLists.txt`，由 `update_cmake.sh` 接入 |
-| TSX仓库 | `d-sun-cs/tsx`，`research/ceph-v18.2.7`，嵌在 `src/erasure-code/tsx` 的独立Git仓库。origin为 `git@github.com:d-sun-cs/tsx.git`。本版包含 r69 的源码注释导览、r70–r71 的接入精简及 r72 的参数示例。上一发布基线为 `65cbc15`（r68） |
+| TSX仓库 | `d-sun-cs/tsx`，`research/ceph-v18.2.7`，嵌在 `src/erasure-code/tsx` 的独立Git仓库。origin为 `git@github.com:d-sun-cs/tsx.git`。已发布 `0d88022`（r72），包含源码导览、Ceph 接入精简及参数示例。r75 解码重构、测试和导览在本地工作区 |
 | 历史复现基线 | 已核对远端 `3c6be659a14a48cb87247b028c1ef87800b33c95`，包含r50分窗原地解码、r51复用加载和首写优化。r52为本机发布后复测记录。上一发布基线 `bb11837af1547de13cd8124e530b7d918e0071cf` 包含融合编码、可变偶数k和原始符号Redis键，r49测该产物。`19bd227` 保留旧摘要格式 |
-| M1 | `tsx_lrc` 独立实现G+/G−和组内XOR。两种模式仅区分尾部存放位置，`fasttt` 片内保留，`fasttt-redis` 输出k+4片等长分片并将尾部存Redis。一份 L 和一份 G 修双缺片、G+、L、G− 修三缺片，均沿用普通 FastTT 的分窗映射和 zigzag。双数据缺片同时需要新 G 时，在同次代入和消元中累加。旧 `scaffold` profile 已移除 |
+| M1 | `tsx_lrc` 独立实现G+/G−和组内XOR。两种模式仅区分尾部存放位置，`fasttt` 片内保留，`fasttt-redis` 输出k+4片等长分片并将尾部存Redis。按 L0、L1、全局顺序分派。支持同组 L 和 G 修双片、G± 加 L 修三片、G± 加两 L 修四片。继续沿用分窗映射和 zigzag，双片修复仍可同时累加新 G |
 | M2 | `bda0421` 包含已构建和内存验证的 `tsx_mt` 原型，固定8+3。同一插件实例共享线程预算。当前支持编码、P0可用的单数据片恢复及校验重建 |
 | 论文实验口径 | 每块2MiB（2048KiB），FastTT编码symbol固定256位（32B）。普通 FastTT 沿用 Redis。FastTT-LRC 默认片内尾部，历史 Redis 对照显式传 `fasttt-redis` |
-| 验证 | r71 在官方基类下重建并安装，两模式各通过 303 次 2 MiB benchmark 逐字节修复。两组各缺两片的 36 种理论可解，当前均拒绝。见第6节 |
+| 验证 | r75 已构建并安装，两模式各测 793 种 2 MiB 擦除，723 种逐字节通过，70 种预期 EIO。相对 r72 新增 36 种双组四数据片恢复，既有结果及选片一致 |
 | 实验边界 | FastTT-LRC 的两种模式和 `tsx_mt` 均在单机内存工具中实验。Redis 模式使用等长片与外置移位尾部 |
 
 ## 1. 毕业论文目标与开发计划
@@ -22,7 +22,7 @@
 
 1. **内存参考阶段已完成。** 先构建真实移位编码，再接入选片、局部恢复、联合求解和校验重建。内存布局与全部298种一至三擦除作为后续回归基线。
 2. **Redis等长元数据阶段已完成内存验证。** 参照普通TSX在Redis存移位尾部，用各全局校验首个原始符号及片号定位。当前优先用片内尾部开展 FastTT-LRC 实验，Redis 供等长片和外置尾部复测。
-3. **单线程基线已验证。** 编码将四份校验融合到同次遍历，支持偶数 k。r66、r67 先后将 L、G 的双缺片和 G+、L、G− 的三缺片恢复改为普通 FastTT 的分窗映射和原地消元，作为双组四缺片研究的当前基线。第5节给出候选和验证方案。后续 ISA 对照使用独立插件，仅比较两边均能恢复的用例，并记录选片、尾部模式及对应开销。
+3. **单线程基线已验证。** 编码将四份校验融合到同次遍历，支持偶数 k。r75 将读前和解码沿同一个 `filter_erasures` 分派，并接入双组四片的分窗原地消元。局部和全局阶段先按片分步完成，跨阶段访存融合留待后续。第5、6节记录当前实现与验证。后续 ISA 对照使用独立插件，仅比较两边均能恢复的用例，并记录选片、尾部模式及对应开销。
 4. **M2 多线程原型，论文第二部分的备选。** `tsx_mt` 用普通8+3的P0和G±公式，固定32B符号。旧输入窗口 `[0,16)`、`[16,32)` 同时写G+的 `[16,23)`。例如D1[15]和D0[16]都更新G+[16]。新实现每个任务只写自己的一段输出，按输出索引减移位找输入。所有输入共享只读，最后一个任务计算尾部。OpenMP区域结束后才返回或写Redis。旧详细设计见 `8ad62fe:docs/agent/fasttt-handoff.md` 第6节。
 
    - `threads`（默认4，范围1..64）是**同一插件实例**的计算线程上限，包含调用线程。调用线程先取一个许可，再尝试取空闲许可组成OpenMP团队，完成后归还。计算区外的Ceph准备、Redis与等待线程不计入上限。备选研究问题是用活跃请求数分配同一线程预算，比较现有策略与新策略在相同核数下的吞吐和 P95 延迟。
@@ -144,19 +144,19 @@ done
 
 ## 4. 当前代码与接口
 
-中文源码讲解有三条导览。核心流程和实现细节沿编码、选片、解码调用链。源码注释按主题单独查阅，以片号、字节范围和成员值解释 `add_window` 等结构与函数。流程在关键参数首次出现时给出实际取值，例如从 `want={2}` 跟到 `minimum={0,1,3,10}` 和 `decode` 的输入缓冲。三条导览的 122 处源码定位和 53 个跳转已核对。 [FastTT-LRC CodeTour](../fasttt-lrc-codetour.md)
+三条中文 CodeTour 分别覆盖核心流程、细节和源码注释。读前从 `want={2}` 跟到 `minimum={0,1,3,10}` 和解码实收缓冲。混合请求展示先补 D4 再联合解三片，以及两组各缺两片时的四路映射。132 处源码定位和 44 个跳转已核对。 [FastTT-LRC CodeTour](../fasttt-lrc-codetour.md)
 
 | 文件或函数 | 职责 |
 | --- | --- |
 | `ErasureCodePluginTsxLrc.cc` | Registry注册、创建和初始化 |
-| `ErasureCodeTsxLrc.cc` | `layers_init` 填写三层的物理片号。`encode_chunks` 写校验。`make_repair_plan` 为minimum和decode共用。`recover_fasttt` 执行移位联合恢复 |
+| `ErasureCodeTsxLrc.cc` | `Layout` 计算两组和四份校验的片号。`filter_erasures` 为选片和解码共用。`write_local` 执行组内 XOR，`recover_fasttt` 分派全局恢复 |
 | `TestErasureCodeTsxLrc.cc` | 通过Registry加载.so，覆盖真实校验、只传选中输入、输出字节、错误路径、守护进程模式 |
 | `ceph_erasure_code_benchmark.cc/.h` | TSX 实验版工具的源文件，构建为 `ceph_erasure_code_benchmark_tsx` |
 | `check_lrc.sh`、`coding_benchmark_lrc.sh` | 根目录单机接口测试和内存 benchmark 入口 |
 | `ErasureCodePluginTsxMt.cc`、`ErasureCodeTsxMt.cc/.h` | 注册独立的 `tsx_mt`。复用Ceph encode/decode入口，按输出分段写G+、P0、G−，通过P0恢复单数据片 |
 | `TestErasureCodeTsxMt.cc`、`coding_benchmark_mt.sh` | 装载已安装插件，独立公式与Redis验证，测同实例并发的吞吐及请求延迟 |
 
-两种模式都使用 `plugin=tsx_lrc m=2` 并显式设置mode。支持偶数k=4..32，默认8，`locality=k/2`（可省略）。`Layout` 推导D、G±、L0/L1的编号。`Layer` 只保留 `data` 和 `coding` 的物理片号，借鉴官方LRC的成员表和局部优先。编码直接调FastTT融合内核，局部恢复按 `step.helpers` 读片。旧 `scaffold`、子插件工厂和层内编号映射已移除。
+两种模式都使用 `plugin=tsx_lrc m=2` 并显式设置mode。支持偶数k=4..32，默认8，`locality=k/2`（可省略）。`Layout` 推导D、G±、L0/L1的编号。`local_erasure` 判定组内是否恰缺一片，`for_local_inputs` 让选片和 XOR 共用同一组输入。`Recovery` 保存 L0/L1 的目标、剩余数据片、与之对应的幸存校验和待重建的 G。
 
 两种模式继承官方 Ceph v18.2.7 的 `encode/decode/decode_concat`。低层 `encode_chunks` 和 `decode_chunks` 使用基类准备的工作槽。公开 `encode` 按 `want_to_encode` 筛结果，错误返回行为见第2节。解码 `chunks` 的键代表有效输入，`decoded` 为缺片分配的是待写工作槽。插件成功后保留已读片和已恢复片，解码失败时清空输出。已读字节可能共享，计算只写恢复目标。公开 `decode` 在目标全部存在时直接返回。
 
@@ -175,12 +175,12 @@ G-[t] = XOR(j=0..k-1) D_j[t-(k-1-j)]
 
 完整G±各B+32(k−1)字节，D和L均B。`get_chunk_size` 报告B，`decode_concat` 返回补齐后的kB数据。inline模式直接输出完整G±。Redis模式原样输出每个G的前B字节，k+4片均为B。键为 `fasttt:lrc:raw-tail:v1:<片号>:` 加该G首个32B二进制符号，值仅为32(k−1)B的溢出尾部。k=8时每份值224B。同键可覆盖，当前只模拟尾部I/O，实验按条带使用。旧摘要格式的条带须重新编码后运行新基准。
 
-局部层先做组内单缺片 XOR。剩余全局工作由 `choose_equations` 从可用 L0/L1/G+/G− 为最多三个缺失数据片选独立方程，并由规划器反向裁掉无关步骤。移位多项式矩阵只用于选片，计算内核在 `recover_fasttt` 按所选校验分派：
+`filter_erasures` 先标出 L0 和 L1 能恢复的单缺片。局部已覆盖 `want` 时，只保留请求的局部目标。否则局部恢复先执行，已恢复数据供全局阶段代入。选片直接汇总可读请求片、本次局部输入、可用数据及映射校验，后续再用齐全数据补请求的 L。
 
 - 单缺片从一条方程直接扣减。若同一步要重建另一个 G，`recover_single_and_global` 用当前恢复符号更新新 G 的对应位置，最后填其首尾。
 - 同组双缺片选中一份 L 和一份 G 时，共用 `recover_same_group_pair`。例如 D0、D1 读 D2～D7、L0、G+。A 在 G 的移位较小，B 的移位比 A 大 d。按窗把 G 对齐复制到 A，L 复制到 B，再代入已知符号。完成代入的位置分别存 `R[t]=A[t] XOR B[t−d]`、`S[t]=A[t] XOR B[t]`。消元时 A[t] 已抵消早先 B 的贡献，先做 `b[t] ^= a[t]`，再做 `a[t+d] ^= b[t]`。A 的反馈位置已经初始化，后续复制只补 A 中尚未复制的区间。输入处理到 `end` 时，后续已知符号最早会更新 A 的 `end−pivot`，所以只消元该位置之前的完整窗，最后再处理剩余位置。
 - `RebuildGlobal` 由修复步骤是否要求另一份 G 决定。启用时还要初始化待写的新 G，在代入已知数据和每次消元后按移位累加同一批符号，外层统一保存尾部。纯双缺片复用同一内核的复制、代入和消元。
-- 三缺片选中 G+、L、G− 时走 `recover_three_data`。从小到大将 G+、中间片所属组的 L、G− 按窗复制到 A、B、C 三个缺片地址。D0、D1、D2 同缺时，一次读取 D3[t] 就更新 A[t+3]、B[t]、C[t−1] 的片内位置。收齐两边的移位贡献后，从 A、C 取当前符号，消去 B 的局部式，再按移位差前推到 A、C 的后续位置。只选两份 G 修两片时走 `recover_pair_with_both_globals`。
+- 三缺片走 `recover_mapped_data<false>`，将 G+、中间片所属组的 L、G− 按窗映射到按号排列的三个输出。四缺片须两组各缺两片且四份校验可用，走 `recover_mapped_data<true>`，增加第二个局部槽。两种情况都先取两端当前符号，再解局部槽，最后按移位差前推。只选 G± 修两片时走 `recover_pair_with_both_globals`。
 
 幸存 L/G 及 Redis 回复只读。联合消元在缺片槽内更新残差并得到最终符号。r68 删除了对幸存 G 首尾的附加一致性诊断，单缺片只求目标数据覆盖的区间。重建新 G 时仍写全首尾。调试若需要这项诊断，可查 `a839ce9` 中的 `check_global_edges`。输入片长异常返回 EINVAL，四擦除反例 {0,1,8,9} 只剩一条局部方程。
 
@@ -188,14 +188,22 @@ G-[t] = XOR(j=0..k-1) D_j[t-(k-1-j)]
 
 `RedisTails` 每次调用按需建立连接，默认 `127.0.0.1:6379`（profile `redis-port` 可调）。编码用MSET写两份尾部后，通过bufferlist引用保留同一缓冲的主片。联合恢复只GET所选G，主片只读，尾部直接读取该Redis回复持有的字节。解码按符号偏移直接访问这两个区域。重建G后写回尾部。局部修复没有Redis操作。选中键缺失返ENOENT，长度、连接或Redis回复异常返EIO，暂不重选。实验键无自动过期和回收。两种FastTT模式仅接受 `CODE_ENVIRONMENT_UTILITY` 和 `CODE_ENVIRONMENT_UTILITY_NODOUT`，实验范围见第1节。
 
-**论文第二部分候选 · 双组各缺两片的流式联合修复。** 局部 XOR 可以进入联合方程，Azure 的有限域 LRC 也明确使用四个局部／全局方程处理两组各坏两片。Ceph v18.2.7 的官方插件按层单独调用子码，属于不同的解码实现。普通 FastTT 已用 P0 和 G+ 逐符号回代，r66 的同组双缺片在 LRC 上沿用这一分窗原地消元顺序。自移位异或用于下述四缺片方程推导。 [Azure LRC §2.2.1](https://www.usenix.org/system/files/conference/atc12/atc12-final181_0.pdf#page=3)
+**论文第二部分候选 · 双组各缺两片的流式联合修复。** 局部 XOR 可以进入联合方程，Azure 的有限域 LRC 也明确使用四个局部／全局方程处理两组各坏两片。Ceph v18.2.7 的官方插件按层单独调用子码，属于不同的解码实现。普通 FastTT 已用 P0 和 G+ 逐符号回代。四缺片可以延续原地映射和逐符号前推。 [Azure LRC §2.2.1](https://www.usenix.org/system/files/conference/atc12/atc12-final181_0.pdf#page=3)
 
-- **现状与方法。** 例如 D0、D1、D4、D5 同失，L0/L1 和 G± 都在，现有 `make_repair_plan` 仍因四个数据未解拒绝。先从两份 L 的残差分别消去 D0 和 D4。G± 剩下两个组的差分流 U、V。对本例，U[t]=D1[t] XOR D1[t−1]，V 对应 D5。扣掉已知量并对齐后，G+ 给 U[t] XOR V[t−4]，G− 给 U[t−4] XOR V[t]。两路只引用较早符号，可以按窗生成，直接写回四片。一般前组 a<b、后组 c<d 时，反馈距离是 c−a 与 d−b，组内差分距离是 b−a 与 d−c。保留少量边界历史即可。
-- **实验。** 当前 2 MiB benchmark 已复现 D0+D1+D4+D5 在选片阶段返回 EIO。随机 32 B 符号计算验证了 k=6/8/10 和四种片长下的 580 个恢复用例。插件路径待实现。规划限四份校验都在且两组各缺两片，默认 8+2+2 对应 36 种组合，每次读四个幸存数据片加四个校验片。验完 36 种后重跑全部 495 种四擦除及 298 种一至三擦除。用整片生成 U/V 的同方程参考与分窗实现做 A/B，固定 2 MiB、AVX2 和相同尾部模式，先测默认片内模式，量化峰值临时空间与整次解码耗时。
-- **补充方向。** 让 `choose_equations` 优先选出求解所需符号全在主片的 G，再由 `recover_fasttt` 跳过该次 Redis GET。当前格式下，D0+D1 可读 G+ 主片，D6+D7 可读 G− 主片。默认片长的随机符号模型中，保留 G± 的前区间时有 6/12 个同组双缺片可完全不用尾部，主片偏移一符号并从可用边界求解时有 8/12 个。首版只评估当前格式，记录 GET、成功率和延迟。
+- **原地映射。** 对前组 a<b、后组 c<d，将 G+、L0、L1、G− 的残差对齐到四个缺片槽 A、B、C、D。收到全部已知贡献后，当前 A 和 D 只依赖较早位置的缺失符号。由它们分别异或 B 和 C 的局部残差，再将四个恢复符号按各自正移位差前推。每个幸存符号加载一次，更新两个全局槽及一个所属组的局部槽。`recover_mapped_data<true>` 与三片共用分窗代入和消元。此前由局部方程消元形成的 U/V 差分方案留作对照。
+- **覆盖与实验。** 该插件路径已通过两种模式的 36 种双组四数据片恢复。默认布局读四个幸存数据片和四份校验。论文对照可用整片生成 U/V 的同方程参考，固定 2 MiB、AVX2 和片内尾部，测峰值工作缓冲与解码耗时。
+- **补充方向。** 让 `filter_erasures` 优先选出求解所需符号全在主片的 G，再由 `recover_fasttt` 跳过该次 Redis GET。当前格式下，D0+D1 可读 G+ 主片，D6+D7 可读 G− 主片。默认片长的随机符号模型中，保留 G± 的前区间时有 6/12 个同组双缺片可完全不用尾部，主片偏移一符号并从可用边界求解时有 8/12 个。首版只评估当前格式，记录 GET、成功率和延迟。
 - **码转换备选。** P0=L0 XOR L1 且两布局的 G± 公式一致，8+3 到 8+2+2 可由 P0 加 4 个数据片求出两份 L，逆向可由两份 L 得到 P0。Redis 尾部需要按目标格式迁移键值。该方向有较近先例，单做拆分合并优先级较低。 [HACFS](https://www.usenix.org/system/files/conference/fast15/fast15-paper-xia.pdf#page=9) · [Shift-XOR Convertible LRC，ISIT 2025](https://2025.ieee-isit.org/media/document/isit-2025final-programpdf#page=49)
 
 ## 6. 验证结果与版本边界
+
+r75 已在官方基线构建并安装。片内和 Redis 模式各验证 793 种 2 MiB 擦除，1～4 缺片分别成功 12/66/220/425 种，余下 70 种预期 EIO。与 r72 对照，757 种选片和状态相同，新增 36 种四数据片恢复。接口测试、两模式根脚本各 305 次逐字节检查及 8 类计时通过。日志在 `local_workspace/ec-tests/tsx-lrc-funnel-20261213-xKhl5f47/`，看 `mask-summary.log`、`checks.log` 和 `timing-ab.log`。
+
+r74 独立验证。默认布局的显式分派模型与移位多项式秩在 12/66/220/425 个一至四擦除可恢复用例上一致。17,836 次全目标或部分目标请求用选择出的片重规划，结果一致。AVX2 四片分窗原型验证偶数 k=4..32 的 416,704 个短片用例和默认布局 36 个 2 MiB 用例。当时对照产物为 r72。原型和对照在 `local_workspace/ec-tests/tsx-lrc-funnel-review-20261213-MDrhghAn/`。
+
+r73 规划评估基于 `0d88022`。独立原型将循环改为局部、全局、局部三个阶段，并按缺片形状直接选方程。偶数 k=4..32 的 242,060 个局部阶段后状态与原选择器的方程和顺序完全一致。默认布局片内模式的 298 种一至三擦除通过 2 MiB 逐字节对照，输入片号和字节数一致。五个用例七轮各 200 次，中位耗时变化在 −0.30% 至 +0.69%。
+
+另用已安装产物屏蔽指定的候选 L，验证替代路径。2 MiB/片、片内模式、Xeon 8358 单线程，每种位置三轮各 80 次。12 种同组双缺片改选 G± 后，按位置取中位耗时下降 3.94%。48 种跨组三缺片直接走 G± 和中间片的 L，较先局部再联合的中位耗时下降 14.78%。两组对照每次均读 8 片，改选后多一份全局尾部。原型和数据在 `local_workspace/ec-tests/tsx-lrc-planner-review-20261213-2zJcwv6N/`，看 `prototype.diff`、`medians.csv` 和 `positions.csv`。
 
 r71 接入验证。干净父树、旧版和部分接入父树均收敛为一份 CMake 修改，重复执行一致，额外本地改动在写入前报告冲突。两种 benchmark 重新构建并通过 ISA 单擦除。实测 D2 局部修复时，官方工具的输入没有 L0/L1，TSX 工具只传 D0、D1、D3、L0，共 8 MiB。默认片内与显式 Redis 各通过 303 次 2 MiB 逐字节修复及 1 次预期拒绝，接口测试通过。日志在 `local_workspace/ec-tests/tsx-ceph-stock-base-20261211-fYuccMQp/`。r70 迁移后的 M2 通过 11 种单擦除与双路执行，日志在 `local_workspace/ec-tests/tsx-ceph-minimal-integration-20261211-6tq10NAa/`。
 

@@ -160,6 +160,8 @@ static void test_fasttt(const string& directory)
     repair(code, all, {0,10}, {0,10}, true, {1,2,3,4,5,6,7,8});
     repair(code, all, {0,1,8}, {0,1,8}, true, {2,3,4,5,6,7,9,10});
     repair(code, all, {0,1,2}, {0,1,2}, true, {3,4,5,6,7,8,9,10});
+    repair(code, all, {0,1,2,4}, {0,1,2,4}, true, {3,5,6,7,8,9,10,11});
+    repair(code, all, {0,1,4,5}, {0,1,4,5}, true, {2,3,6,7,8,9,10,11});
     repair(code, all, {0,1,8,9}, {0,1}, false);
     Chunks parity_only;
     check(code->encode({8,9,10,11}, raw, &parity_only) == 0 &&
@@ -354,6 +356,7 @@ static void test_variable_layout(const string& directory, const string& mode, co
       repair(code, encoded, {k-1}, {k-1}, true);
       repair(code, encoded, {k-2,k-1,k}, {k-2,k-1,k}, true);
       repair(code, encoded, {k-2,k-1,k+1}, {k-2,k-1,k+1}, true);
+      repair(code, encoded, {0,1,k-2,k-1}, {0,1,k-2,k-1}, true);
       if (k >= 6) {
         repair(code, encoded, {k-3,k-2,k-1}, {k-3,k-2,k-1}, true);
       }
