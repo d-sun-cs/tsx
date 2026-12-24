@@ -1,43 +1,35 @@
-# FastTT-LRC 中文源码导览
+# FastTT-LRC 源码导览
 
-## 在 VS Code 中播放
+从 [核心流程](../.tours/fasttt-lrc.tour) 开始。把 `src/erasure-code/tsx` 作为工作区文件夹打开，或在 Ceph 工作区用 **File → Add Folder to Workspace…** 加入它。在 VS Code 资源管理器的 **CodeTour** 中选择导览。基类源码取自相邻的 Ceph v18.2.7。
 
-1. 将 TSX 仓库作为工作区文件夹打开。单独阅读时用 **File → Open Folder…** 打开 `src/erasure-code/tsx`。如果当前已经打开整个 Ceph，可以用 **File → Add Folder to Workspace…** 把同一个 `tsx` 目录加入当前工作区。
-2. 在资源管理器的 **CodeTour** 区域展开 **FastTT-LRC 核心流程**，从 **发起编码** 开始。也可以从命令面板运行 **CodeTour: Start Tour**。刚加入目录时若列表尚未刷新，可运行 **Developer: Reload Window**。
-3. 用 **Next / Previous** 顺序阅读。每步标题下方显示调用路径。看完主线后，打开 **FastTT-LRC 实现细节**，从 **从脚本传入一次编码** 开始。
-4. 遇到一个想单独了解的变量或函数时，展开 **FastTT-LRC 源码注释**，按标题选对应的步骤。流程里的相关步骤也有跳转链接。
+## 先记住这一次请求
 
-核心流程和实现细节都定位到 TSX 目录里的实验版 benchmark，以及父仓库的 Ceph 基类。基类步骤按 `tsx` 在 `src/erasure-code/tsx` 下的接入布局查找源码，使用 Ceph v18.2.7。 [CodeTour 导览格式](https://github.com/microsoft/codetour/blob/main/README.md#tour-files)
+同一条带丢失 **D0、D1、D4、G−**。读代码时始终看四份校验。箭头右边是最终写入的分片。
 
-## 核心流程与实现细节
-
-| 导览 | 编码 | 解码 |
+| 校验 | 编码时收集哪些数据 | 本次解码往哪里写 |
 | --- | --- | --- |
-| [核心流程](../.tours/fasttt-lrc.tour) | 第 1～5 步，从 `encode`、基类切片到一趟写出四份校验。 | 第 6～18 步，从三层过滤到局部 XOR、两片到四片的联合恢复，再核对结果。 |
-| [实现细节](../.tours/fasttt-lrc-details.tour) | 第 1～27 步，从脚本配置和初始化到缓冲准备、窗口算法、Redis 尾部和编码返回。第 7 步发起 `encode`，第 16 步解释 `WriteLocals`。 | 第 28～40 步跟读前过滤和选片，第 41～64 步跟解码和逐字节核对，第 65～73 步看三片内核，第 74～79 步看四片擦除的两条路径，第 80～86 步看重建 G。 |
+| L0 | D0～D3 同位置异或 | L0 → D1。和 G+ 联立，收到 D0 后得出 D1 |
+| L1 | D4～D7 同位置异或 | L1 → D4。单独写出 D4，同一份值供两个 G 使用 |
+| G+ | Dj 向后移 j 个符号 | G+ → D0。在 D0 槽里代入、消元 |
+| G− | Dj 向后移 7−j 个符号 | G− → G−。累加幸存数据和刚修出的数据 |
 
-两条流程都先看单缺 D2，再看同组缺 D0、D1。后面的混合用例对照两条路径。缺 D0、D1、D2、D4 时，先由 L1 补 D4，再联合修复三片。缺 D0、D1、D4、D5 时，四份校验按片号映射，由一个联合内核恢复。
+核心流程第 6 步从 `coding_benchmark_lrc.sh` 的 `local-and-joint` 开始解码。只想看解码细节，直接从第 03 段进入。**03 到 05 是同一次调用**，第 06 段才换请求。
 
-### 读调用路径
+| 顺序 | 问题 | 读完时程序走到哪里 |
+| --- | --- | --- |
+| [01 编码入口与切片](../.tours/fasttt-lrc-details-01-encode-entry.tour) | k、分组和片长从哪里来 | 确定分组范围，基类切片，进入 `encode_chunks` |
+| [02 分窗编码与校验输出](../.tours/fasttt-lrc-details-02-encode-windows.tour) | 一对数据怎样同时写 L 和两份 G | 理解窗口重叠、相邻合并和尾部，拿到完整码字 |
+| [03 四份校验怎样选片](../.tours/fasttt-lrc-details-03-parity-selection.tour) | 哪份校验独立工作，哪份参与联立 | `recovery.target` 定下四行目标，benchmark 取得八个读片 |
+| [04 绑定输出与代入幸存数据](../.tours/fasttt-lrc-details-04-maperasure.tour) | 局部输出和联合方程如何分开 | 第 5～10 步把 D4 交给 `local[1]`，其余三行交给 `maperasure`。第 17～21 步准备校验初值，第 22～24 步跟 D2[2] 进入三行 |
+| [05 局部求解与全局消元](../.tours/fasttt-lrc-details-05-two-tone.tour) | D4、D0、D1 各在何时补进 G− | 第 1～3 步看组 1 如何按列求出 D4[4]、只写一次并补入两份 G。第 12 步核对 G−[7] 的八项，最终比对四个目标 |
+| [06 其他擦除如何走同一流程](../.tours/fasttt-lrc-details-06-other-erasures.tour) | 换了擦除，哪几行改变 | 1～7 步看纯局部和补 G，其中第 4、5 步看中间窗口的四输入展开。8～12 步看缺 L、反向解、三片和四片，13～15 步追踪中间窗口和 D0[7] 的读写，16～18 步看拒绝、重选与测试 |
 
-路径从 benchmark 的 `main()` 沿 `ErasureCodeBench::run()` 进入本轮的 `encode()` 或 `decode()`。`↳` 表示调用继续到了另一个源码文件。阶段名带缺片号时，表示这一步正在看哪次修复请求。选片返回后，路径会回到 benchmark 的 `decode_once()`，再沿基类 `decode()` 进入实际修复。
+每步开头标出标题和调用路径。跨文件时用 `↳`，结构体注明首次使用和定义位置。段内用 **Next / Previous**。段尾用 **Next Tour** 顺接，首步也可用 **Previous Tour** 回到上一段开头。正文同名链接可跳到专题，顺读时无需点击。[CodeTour 导览接续](https://github.com/microsoft/codetour/blob/main/README.md#linking-tours) · [步骤引用](https://github.com/microsoft/codetour/blob/main/README.md#tour-references)
 
-数据结构步骤同时标出**首次用到**和**定义位置**。例如 `Recovery` 在 `_minimum_to_decode()` 中创建，定义在 `ErasureCodeTsxLrc.cc` 的匿名命名空间。正文中的链接可以跳到标明的步骤。临时查其他符号可用 VS Code 的 **Peek Definition**，或用 **Go to Definition** 后 **Go Back**。[CodeTour 导览内与跨导览跳转](https://github.com/microsoft/codetour/blob/main/README.md#tour-references)
+[FastTT 设计与开发指南](fasttt.md) 第 2 节用这笔请求说明分工，第 3 节讲跨窗依赖，第 5 节给出构建与复测命令。
 
-[设计说明](fasttt-lrc-design.md)适合快速回顾布局和接口，[开发交接](agent/fasttt-handoff.md)保存构建和实验命令。
+## 更新导览时核对
 
-## 按主题查源码注释
-
-源码注释的每步都可单独阅读。标题下标出代码所属的类型或函数。正文用实际片号、字节偏移和成员取值说明这几行的作用。阅读代码时，也可以悬停在行边的 CodeTour 标记上，从提示中的 **Start Tour** 打开对应的注释。 [源码注释导览](../.tours/fasttt-lrc-annotations.tour)
-
-| 步骤 | 查阅内容 |
-| --- | --- |
-| 1～8 | 校验按窗写入。第 2 步算出 `add_window()` 的三个返回成员，第 3 步看 G− 反向扩展，第 4 步看首写和 XOR。 |
-| 9～14 | 分片尺寸、移位单位、全局校验内存和 Redis 裁剪。 |
-| 15～19 | 局部组边界、`Recovery` 成员、单缺片判定、外部读集与有效片。 |
-| 20～26 | 取数和代入地址、缺片映射、解码进度以及新校验的边缘。 |
-| 27～28 | 四片内核中第二个局部输出槽的来源和反馈偏移。 |
-
-## 更新导览
-
-用 `file` 和 `pattern` 定位源码，用 `title` 提供侧栏标题，正文第一行写 `## 步骤标题`。核心流程和实现细节按调用和返回顺序安排，说明数据结构时标出首次使用和定义位置。关键参数第一次出现时，沿当前请求给出实际取值，并说清片号、字节缓冲或偏移单位。源码注释按主题安排，正文注明所在函数或类型。调整标题或顺序后，检查源码定位和跳转目标。
+- 每步的 `file` 和 `pattern` 在对应文件内只匹配一行。正文首行是和 `title` 相同的二级标题，跨步链接用目标的原题。
+- 主线始终跟同一笔请求。新增函数、数据结构或分支时，交代它解决什么、读写哪些位置、返回哪里。替代路径在第 06 段展开。
+- 段落改名或调整步骤后，核对 `nextTour`、跨段引用和本页顺序。

@@ -1,0 +1,104 @@
+{
+  "$schema": "https://aka.ms/codetour-schema",
+  "title": "FastTT-LRC 03 四份校验怎样选片",
+  "description": "从 benchmark 到 minimum_to_decode。先看 L0、L1 各能做什么，再把剩余数据映射到校验，交回必要的片号。",
+  "nextTour": "FastTT-LRC 04 绑定输出与代入幸存数据",
+  "steps": [
+    {
+      "title": "固定 D0、D1、D4、G− 同缺",
+      "file": "coding_benchmark_lrc.sh",
+      "pattern": "^measure local-and-joint decode 8 0 1 4 9$",
+      "description": "## 固定 D0、D1、D4、G− 同缺\n\n**调用路径 · 选片 · 先看整条路线**  \n`coding_benchmark_lrc.sh` → `measure` → `ceph_erasure_code_benchmark_tsx`\n\n第 01、02 段已经算出四份校验。从这里到第 05 段只走脚本 `local-and-joint` 这一笔。\n\n- 第 03 段用片号决定每份校验的任务。\n- 第 04 段绑定实际内存，代入已知数据。\n- 第 05 段求 D4、D0、D1，并同时写好 G−。\n\n`measure` 后面的 `8` 是脚本期望的读片数。后四个数才是擦除编号。默认 `k=8`，G+、G−、L0、L1 依次为 8、9、10、11。"
+    },
+    {
+      "title": "want 从哪些片号得来",
+      "file": "ceph_erasure_code_benchmark.cc",
+      "pattern": "^  const auto& targets = decode_only_erased \\? erased_targets : want;$",
+      "description": "## want 从哪些片号得来\n\n**调用路径 · 选片 · 构造目标**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`\n\nbenchmark 留下完整的 `all_chunks` 供核对，再从另一张表里拿掉 0、1、4、9。此时 `chunks` 只有幸存片。\n\n启用 `--decode-only-erased` 后，两张表的键之差成为 `erased_targets`。所以这一轮 `targets={0,1,4,9}`，传给插件就叫 `want`。它同时包括数据和校验。"
+    },
+    {
+      "title": "把目标和所有可读片交给 Ceph",
+      "file": "ceph_erasure_code_benchmark.cc",
+      "pattern": "^    int r = erasure_code->minimum_to_decode\\(targets, available, &minimum\\);$",
+      "description": "## 把目标和所有可读片交给 Ceph\n\n**调用路径 · 选片 · 调用公开接口**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`\n\n开启 `--use-minimum` 后，`available` 来自幸存表的键，本轮为 `{2,3,5,6,7,8,10,11}`。第三个参数 `&minimum` 接收插件的选择。\n\n本例最后恰好要读这八片。若只缺 D2，虽然有十一片可读，最终只选其中四片。两种场景用同一套规则。"
+    },
+    {
+      "title": "Ceph 把片号交给插件",
+      "file": "../ErasureCode.cc",
+      "pattern": "^  int r = _minimum_to_decode\\(want_to_read, available_chunks, &minimum_shard_ids\\);$",
+      "description": "## Ceph 把片号交给插件\n\n**调用路径 · 选片 · 进入插件**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `minimum_to_decode()`\n\n这里是 Ceph v18.2.7 的基类。公开接口最后要交回“片号和读取范围”。它先用一个空集合 `minimum_shard_ids` 调插件的 `_minimum_to_decode`，让插件只回答该读哪些片。\n\n下一步进入 TSX 的解码文件。整个选片过程尚未读任何片内字节。"
+    },
+    {
+      "title": "把片号集合变成按编号查的位表",
+      "file": "ErasureCodeTsxLrcDecode.cc",
+      "pattern": "^  const auto inputs = shard_ids\\(available\\);$",
+      "description": "## 把片号集合变成按编号查的位表\n\n**调用路径 · 选片 · 输入表示**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `minimum_to_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `_minimum_to_decode()`\n\n先通过 `shard_ids` 把 `available` 和 `want` 各转成一个 `ShardIds`。它是一张固定长度的位表，容量覆盖最多 16 片数据和 4 片校验。下标就是片号。例如 `inputs[8]=true` 表示 G+ 可读，`inputs[9]=false` 表示 G− 不可读。\n\n下一行进入 `map_erasures`，为每份校验确定唯一的输出片。"
+    },
+    {
+      "title": "四个行号和四个物理片号",
+      "file": "ErasureCodeTsxLrc.h",
+      "pattern": "^  enum Row \\{ GPlus, GMinus, L0, L1 \\};$",
+      "description": "## 四个行号和四个物理片号\n\n**首次用到 · 选片 · 给四份校验编号**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `minimum_to_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `_minimum_to_decode()` → `map_erasures()`  \n**定义位置** `ErasureCodeTsxLrc.h` → `ErasureCodeTsxLrc` → `enum Row`\n\n在代码里用四个固定行号访问数组。物理片号则取决于 k。\n\n| 行名 | 下标 | k=8 时的片号 | 覆盖范围 |\n| --- | --- | --- | --- |\n| GPlus | 0 | 8 | 全部数据，正向移位 |\n| GMinus | 1 | 9 | 全部数据，反向移位 |\n| L0 | 2 | 10 | D0～D3 |\n| L1 | 3 | 11 | D4～D7 |\n\n`layout.k + row` 才是 `decoded` 的键。行的存储顺序、认领缺片的顺序和消元的先后顺序各有用途。"
+    },
+    {
+      "title": "Recovery 记录谁负责哪片",
+      "file": "ErasureCodeTsxLrc.h",
+      "pattern": "^  struct Recovery \\{$",
+      "description": "## Recovery 记录谁负责哪片\n\n**首次用到 · 选片 · 保存本轮决定**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `minimum_to_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `_minimum_to_decode()` → `map_erasures()`  \n**定义位置** `ErasureCodeTsxLrc.h` → `ErasureCodeTsxLrc` → `struct Recovery`\n\n成员 `recovery` 从选片保留到这次解码。只存编号和决定，不保存分片内容。\n\n- `want` 记全部目标，`helpers` 在选片结束后记实际要求读的片。\n- `target[row]` 初值 −1 表示跳过，填数据编号表示解数据，填校验自己的物理片号表示重建它。\n- `vertical[group]` 为真表示本组可以独立按同一下标 XOR。为假时看目标，可能要参与全局，也可能没有任务。\n\n按刚才的行顺序，本例最后会得到 `target={0,9,1,4}`。下面跟着代码把它填出来。"
+    },
+    {
+      "title": "收集真正缺失的数据片",
+      "file": "ErasureCodeTsxLrcDecode.cc",
+      "pattern": "^  const auto erased = want & ~inputs;$",
+      "description": "## 收集真正缺失的数据片\n\n**调用路径 · 选片 · 开始局部过滤**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `minimum_to_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `_minimum_to_decode()` → `map_erasures()`\n\n每次进入先清空上次决定。`erased = want & ~inputs` 表示请求中确实没收到的片。没有请求且没读的健康片不用恢复。\n\n`pending` 是待匹配的数据编号表，只有前 `count` 项有效。按 L0 组、L1 组依次扫描，每组内部按编号递增。校验片走自己的行，不进这个队列。"
+    },
+    {
+      "title": "L0 留下两个未知量",
+      "file": "ErasureCodeTsxLrcDecode.cc",
+      "pattern": "^    const unsigned start = count;$",
+      "description": "## L0 留下两个未知量\n\n**调用路径 · 选片 · L0**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `minimum_to_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `_minimum_to_decode()` → `map_erasures()`\n\n先处理组 0。`start=0`，按 `group_begin(0)` 到 `group_begin(1)` 之前的片号 0～3 扫描，收集到 D0、D1，`count=2`。\n\nL0 幸存。即使扣掉 D2 和 D3，仍只有 `D0[t] ⊕ D1[t]`。一个方程不能单独决定两个值，所以暂留 `target[L0]=-1`。后面全局层还可以使用 L0。"
+    },
+    {
+      "title": "L1 取走 D4，留下 D0 和 D1",
+      "file": "ErasureCodeTsxLrcDecode.cc",
+      "pattern": "^      target\\[row\\] = pending\\[--count\\];$",
+      "description": "## L1 取走 D4，留下 D0 和 D1\n\n**调用路径 · 选片 · L1**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `minimum_to_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `_minimum_to_decode()` → `map_erasures()`\n\n进入组 1 时 `start=2`，新增加的只有 D4。满足 `count == start + 1` 且 L1 可读。`pending[--count]` 取出末尾的 4，同时把有效长度退回 2。\n\n此刻 `target[L1]=4`、`vertical[1]=true`。D4 将由 L1 独立恢复。若丢的是 L1 自己，上面的分支会先记目标 11，只有本组数据全在时才可以独立重编码。"
+    },
+    {
+      "title": "全局映射按哪个顺序走",
+      "file": "ErasureCodeTsxLrcDecode.cc",
+      "pattern": "^  for \\(int row : \\{GPlus, L0, L1, GMinus\\}\\) \\{$",
+      "description": "## 全局映射按哪个顺序走\n\n**调用路径 · 选片 · 全局匹配**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `minimum_to_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `_minimum_to_decode()` → `map_erasures()`\n\n剩余编号是 `[0,1]`，`next` 总是指着下一个尚未分配的数据片。逐行判断。\n\n| 次序 | 这一行做了什么 |\n| --- | --- |\n| G+ | 幸存，取 D0，next 变 1。 |\n| L0 | D1 在本组，取 D1，next 变 2。 |\n| L1 | 已在局部层认领 D4，跳过。 |\n| G− | 已丢，写入自己的片号 9。 |\n\n即使数据都分配完，仍要检查丢失的校验。把“重建自己”放在检查 `next == count` 之前就是这个原因。"
+    },
+    {
+      "title": "同组限制与失败条件",
+      "file": "ErasureCodeTsxLrcDecode.cc",
+      "pattern": "^    if \\(row >= L0 && row != L0 \\+ layout\\.group_of\\(data\\)\\) \\{$",
+      "description": "## 同组限制与失败条件\n\n**调用路径 · 选片 · 检查能否求解**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `minimum_to_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `_minimum_to_decode()` → `map_erasures()`\n\nL 只能认领本组数据。G+ 先取最小编号，G− 最后取最大编号，中间的片按所属组分给 L。这样同一时刻先解两端，组内最多再剩一个未知量。原因会在 [为什么两端可以先解][FastTT-LRC 05 局部求解与全局消元#5] 展开。\n\n本例 `next=count=2`，可以继续。若还有数据无人认领，返回 `-EIO`。例如同缺 D0、D1、G+、G−，L0 最多接一片，L1 不含另一片。"
+    },
+    {
+      "title": "从四行推导实际读集",
+      "file": "ErasureCodeTsxLrcDecode.cc",
+      "pattern": "^  const bool global = target\\[GPlus\\] >= 0 \\|\\| target\\[GMinus\\] >= 0;$",
+      "description": "## 从四行推导实际读集\n\n**调用路径 · 选片 · 汇总依赖**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `minimum_to_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `_minimum_to_decode()` → `collect_helpers()`\n\n回到 `_minimum_to_decode`，调用 `collect_helpers`。原本就能读的请求片先保留。只要任一 G 有任务，无论用它解数据还是重建它，都需要全部可读数据。本例选中 D2、D3、D5、D6、D7。\n\n再看校验行。提供方程的 G+、L0、L1 要读，G− 由自己重建，读不到也不用读。只有局部任务时只纳入相关组。"
+    },
+    {
+      "title": "把这次决定留给 decode_chunks",
+      "file": "ErasureCodeTsxLrcDecode.cc",
+      "pattern": "^  recovery\\.helpers = shard_ids\\(\\*minimum\\);$",
+      "description": "## 把这次决定留给 decode_chunks\n\n**调用路径 · 选片 · 供下一次解码复用**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `minimum_to_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `_minimum_to_decode()`\n\n返回集合 `{2,3,5,6,7,8,10,11}`，并把相同的键存进 `recovery.helpers`。结合 `want={0,1,4,9}`，就能在下一次解码时确认该使用这份决定。\n\n下一步回到公开接口，给每个片号补上读取范围。"
+    },
+    {
+      "title": "按片号取回八份完整缓冲",
+      "file": "../ErasureCode.cc",
+      "pattern": "^  default_subchunks\\.push_back\\(make_pair\\(0, get_sub_chunk_count\\(\\)\\)\\);$",
+      "description": "## 按片号取回八份完整缓冲\n\n**调用路径 · 选片 · 返回读取范围**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `minimum_to_decode()`\n\n基类给每个片号附上 `(0, get_sub_chunk_count())`。此处代表整片。benchmark 拿到返回表以后，逐项从幸存缓冲中查找对应地址。"
+    },
+    {
+      "title": "片号选择结束，开始读字节",
+      "file": "ceph_erasure_code_benchmark.cc",
+      "pattern": "^    inputs = &selected;$",
+      "description": "## 片号选择结束，开始读字节\n\n**调用路径 · 选片 · 交给解码**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`\n\n现在 `selected` 里有八份 `bufferlist`。片内模式下七份等长片加一份带 224 B 尾部的 G+，合计 16 MiB + 224 B。这里的字节数是传入解码器的输入长度，不能直接当成 CPU 的访存总量。\n\n下一行实际解码仍请求 `{0,1,4,9}`。**Next Tour** 从这个调用继续，跟四行如何接到内存。"
+    }
+  ]
+}

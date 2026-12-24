@@ -171,6 +171,7 @@ install(TARGETS ec_tsx2 DESTINATION ${erasure_plugin_dir})
 add_library(ec_tsx_lrc SHARED
   ErasureCodePluginTsxLrc.cc
   ErasureCodeTsxLrc.cc
+  ErasureCodeTsxLrcDecode.cc
   $<TARGET_OBJECTS:erasure_code_objs>
   $<TARGET_OBJECTS:crush_objs>
   ${CMAKE_SOURCE_DIR}/src/common/str_map.cc)

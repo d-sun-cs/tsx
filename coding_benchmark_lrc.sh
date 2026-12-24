@@ -96,7 +96,8 @@ measure encode encode 0
 measure local-data decode 4 2
 measure local-parity decode 4 10
 measure joint-pair decode 8 0 1
-measure global-then-local decode 8 0 10
+measure data-and-local-parity decode 8 0 10
+measure local-and-joint decode 8 0 1 4 9
 measure joint-triple decode 8 0 1 2
 measure local-then-triple decode 8 0 1 2 4
 measure joint-four decode 8 0 1 4 5
@@ -109,5 +110,5 @@ if "${cmd[@]}" > "$out/$name.log" 2>&1; then status=0; else status=$?; fi
 }
 printf '%s,1,EXPECTED_REJECTION\n' "$name" >> "$out/checks.csv"
 echo "EXPECTED_REJECTION $mode planner: 0 1 8 9"
-echo "PASS: $checked byte-checked repairs, 1 expected rejection, 8 timing cases. Logs and CSV: $out"
+echo "PASS: $checked byte-checked repairs, 1 expected rejection, 9 timing cases. Logs and CSV: $out"
 echo "Timing includes selection/allocation; stripe_GiB_s counts all 8 data shards, not helper I/O."

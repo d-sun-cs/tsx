@@ -4,5 +4,5 @@ dummy.txt
 build
 *.rdb
 __pycache__/
-docs/agent/.fasttt-handoff.lock
-docs/agent/.fasttt-handoff.*.tmp
+docs/.fasttt.lock
+docs/.fasttt.*.tmp
