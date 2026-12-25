@@ -8,7 +8,7 @@
       "title": "从脚本传入一次编码",
       "file": "coding_benchmark_lrc.sh",
       "pattern": "^base=\\(taskset -c ",
-      "description": "## 从脚本传入一次编码\n\n**调用路径 · 编码 · 准备参数**  \n`coding_benchmark_lrc.sh` → 脚本入口\n\n这一段从脚本的一次随机输入校验跟到 `encode_chunks` 的调用点。脚本向实验版 benchmark 传 `-p tsx_lrc`、`-P k=8 -P m=2 -P locality=4` 和 `-s 16777216`（每片 2 MiB）。`setup` 把 `-P` 解析成 profile，把 `-s` 保存为原始输入字节数。沿 `-w encode` 进入 benchmark。\n\n脚本把校验与计时分开。这里的 `base` 走公开接口，后面能看到基类切片和分配。默认计时用 `timing`，先做一次参考编码，按实际长度备好输出。详见 [默认测速如何复用长片][FastTT-LRC 06 其他擦除如何走同一流程#21]。"
+      "description": "## 从脚本传入一次编码\n\n**调用路径 · 编码 · 准备参数**  \n`coding_benchmark_lrc.sh` → 脚本入口\n\n这一段从脚本的一次随机输入校验跟到 `encode_chunks` 的调用点。脚本向实验版 benchmark 传 `-p tsx_lrc`、`-P k=8 -P m=2 -P locality=4` 和 `-s 16777216`（每片 2 MiB）。`setup` 把 `-P` 解析成 profile，把 `-s` 保存为原始输入字节数。沿 `-w encode` 进入 benchmark。\n\n脚本把校验与计时分开。这里的 `base` 走公开接口，后面能看到基类切片和分配。默认计时用 `timing`，先做一次参考编码，按实际长度备好输出。详见 [默认测速如何复用长片][FastTT-LRC 06 其他擦除如何走同一流程#24]。"
     },
     {
       "title": "由 benchmark 加载插件",

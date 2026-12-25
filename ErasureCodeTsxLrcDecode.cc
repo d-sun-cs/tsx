@@ -113,6 +113,15 @@ int ErasureCodeTsxLrc::_minimum_to_decode(const set<int>& want,
 
 int ErasureCodeTsxLrc::decode_chunks(const set<int>& want, const Chunks& chunks, Chunks* decoded)
 {
+  // One missing shard, all survivors present. Selected subsets still need the map.
+  if (want.size() == 1 && chunks.size() + 1 == get_chunk_count() &&
+      !tails.enabled() && !chunks.contains(*want.begin())) {
+    recovery.helpers.reset();
+    chunk_bytes = chunks.begin()->second.length();
+    repair_one(*want.begin(), *decoded);
+    return 0;
+  }
+
   const auto targets = shard_ids(want);
   const auto inputs = shard_ids(chunks | std::views::keys);
   const bool reuse = recovery.helpers.any() &&
@@ -156,6 +165,29 @@ int ErasureCodeTsxLrc::decode_chunks(const set<int>& want, const Chunks& chunks,
     return !inputs[entry.first] && !targets[entry.first];
   });
   return 0;
+}
+
+void ErasureCodeTsxLrc::repair_one(int id, Chunks& work) const
+{
+  array<const char*, max_data_chunks> input;
+  char* output = prepare_output(id, work);
+  const int symbols = chunk_bytes / shift_bytes;
+  if (layout.is_global(id)) {
+    for (int data = 0; data < layout.k; ++data) {
+      input[data] = work.at(data).c_str();
+    }
+    fasttt::rebuild_global(input.data(), layout.k, symbols, id == layout.k, output, true);
+    return;
+  }
+
+  // Rebuild L from its group, or replace the missing D with L in the same XOR.
+  const int group = id < layout.k ? layout.group_of(id) : id - layout.local_id(0);
+  const int first = layout.group_begin(group);
+  for (int i = 0; i < layout.group_size(); ++i) {
+    const int data = first + i;
+    input[i] = work.at(data == id ? layout.local_id(group) : data).c_str();
+  }
+  fasttt::xor_columns(input.data(), layout.group_size(), symbols, output);
 }
 
 void ErasureCodeTsxLrc::bind_local_repairs(ShardIds inputs, Chunks& work)

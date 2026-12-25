@@ -48,6 +48,24 @@ static ErasureCodeInterfaceRef load(const string& directory,
   return code;
 }
 
+// Supply every survivor, unlike repair() which calls minimum_to_decode first.
+static void test_single_repairs(ErasureCodeInterfaceRef code, const Chunks& all)
+{
+  for (const auto& [id, expected] : all) {
+    Chunks inputs = all, work;
+    inputs.erase(id);
+    check(code->decode({id}, inputs, &work, 0) == 0 &&
+          work.at(id).contents_equal(expected), "single repair or tail mismatch");
+
+    // Reuse the exact output slot as the preallocated benchmark does.
+    char* slot = work.at(id).c_str();
+    memset(slot, 0x5a, expected.length());
+    check(code->decode_chunks({id}, inputs, &work) == 0 &&
+          work.at(id).c_str() == slot && work.at(id).contents_equal(expected),
+          "single repair replaced or incompletely filled the output");
+  }
+}
+
 static void repair(ErasureCodeInterfaceRef code, const Chunks& all,
                    const set<int>& erased, bool supported,
                    const set<int>& expected_helpers = {}, const set<int>& also_read = {})
@@ -195,6 +213,7 @@ static void test_fasttt(const string& directory)
       check(original[parity] == reference_parity(bytes, size, 8, parity),
             "FastTT parity or tail differs at shard " + to_string(parity));
     }
+    test_single_repairs(code, all);
     repair(code, all, {}, true, {2}, {2});
     repair(code, all, {2}, true, {0,1,3,4,5,6,7,10}, all_ids(8));
     repair(code, all, {2,11}, true, {0,1,3,4,5,6,7,10});
@@ -448,6 +467,9 @@ static void test_variable_layout(const string& directory, const string& mode, co
         input.append(sample);
         Chunks stripe;
         check(code->encode(all_ids(k+4), input, &stripe) == 0, "mixed repair setup");
+        if (mode == "fasttt") {
+          test_single_repairs(code, stripe);
+        }
         // 0, 1, 4 and 5 full columns exercise both edges and the unrolled loop.
         repair(code, stripe, {k}, true, all_ids(k));
         repair(code, stripe, {k+1}, true, all_ids(k));

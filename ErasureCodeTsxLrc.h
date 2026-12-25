@@ -154,6 +154,7 @@ private:
   int map_erasures(ShardIds want, ShardIds inputs);
   void collect_helpers(ShardIds inputs, std::set<int>* minimum) const;
 
+  void repair_one(int id, Chunks& work) const;
   void bind_local_repairs(ShardIds inputs, Chunks& work);
   int bind_maperasure(Chunks& work);
   Contribution destinations(int data) const;

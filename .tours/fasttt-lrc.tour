@@ -63,7 +63,7 @@
       "title": "八个外部输入进入 decode",
       "file": "ErasureCodeTsxLrcDecode.cc",
       "pattern": "^  collect_helpers\\(inputs, minimum\\);$",
-      "description": "## 八个外部输入进入 decode\n\n**调用路径 · 解码 · 从片号到缓冲**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `minimum_to_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `_minimum_to_decode()`\n\n需要 G 的移位和，所以读全部幸存数据 D2、D3、D5、D6、D7。再加提供方程的 G+、L0、L1。`minimum={2,3,5,6,7,8,10,11}`。\n\nbenchmark 按这个集合取出八片，调用 Ceph 的 `decode`。基类保留输入并为未读片分配输出槽，然后调用插件的 `decode_chunks`。"
+      "description": "## 八个外部输入进入 decode\n\n**调用路径 · 解码 · 从片号到缓冲**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `minimum_to_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `_minimum_to_decode()`\n\n需要 G 的移位和，所以读全部幸存数据 D2、D3、D5、D6、D7。再加提供方程的 G+、L0、L1。`minimum={2,3,5,6,7,8,10,11}`。\n\nbenchmark 按这个集合取出八片，调用 Ceph 的 `decode`。基类保留输入并为未读片分配输出槽，然后调用插件的 `decode_chunks`。\n\n本例修四片，继续沿用选片结果。只修一片且其他片全部传入时，可直接算出结果，见 [单片请求何时可以提前返回][FastTT-LRC 06 其他擦除如何走同一流程#2]。"
     },
     {
       "title": "独立任务与联合方程各写哪里",
