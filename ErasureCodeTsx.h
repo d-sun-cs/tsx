@@ -66,12 +66,16 @@ public:
   int reencode_one_coding_chunk(uint8_t **data, uint8_t *coding, int blocksize, int slice_delta);
 
 private:
+  template<bool Inline>
+  int encode_windows(std::map<int, ceph::buffer::list> *encoded);
+
   std::string directory;
   // int chunk_count;
   // int data_chunk_count;
   int k;
   int m;
-  redisContext *rctx;
+  bool inline_tails = true;
+  redisContext *rctx = nullptr;
   // redisAsyncContext *rctx;
 };
 

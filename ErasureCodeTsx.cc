@@ -16,6 +16,7 @@
  */
 
 #include <cerrno>
+#include "common/code_environment.h"
 // #include <algorithm>
 // #include <unordered_map>
 #include <immintrin.h>
@@ -28,6 +29,7 @@
 #include "erasure-code/ErasureCodePlugin.h"
 
 #include "ErasureCodeTsx.h"
+#include "FastTTVertical.h"
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_osd
@@ -37,7 +39,6 @@
 #define Kval 8 // to be standardized
 #define Mval 3 // to be standardized
 #define SLICE 32
-#define SLICE_EXP 5
 #define EXTRA_DATA_SIZE 224 // (Kval - 1) * SLICE
 #define EXTRA_SLICE_CNT 7
 #define PARITY_CHUNKS 3
@@ -61,6 +62,7 @@ static ostream &_prefix(std::ostream *_dout)
   return *_dout << "ErasureCodeTsx: ";
 }
 
+template<bool Inline = false>
 class ParityChunkPtr
 {
 public:
@@ -69,23 +71,7 @@ public:
   uint8_t *extradata;
 
   ParityChunkPtr(long blocksize, uint8_t *chunk_ptr, uint8_t *extradata = nullptr)
-      : blocksize(blocksize), chunk_ptr(chunk_ptr), extradata(extradata), zeros(nullptr)
-  {
-
-    if (chunk_ptr == nullptr)
-    {
-      zeros = (uint8_t *)aligned_alloc(SLICE, SLICE);
-      _mm256_store_si256((__m256i *)zeros, _mm256_setzero_si256());
-    }
-  }
-
-  ~ParityChunkPtr()
-  {
-    if (zeros != nullptr)
-    {
-      free(zeros);
-    }
-  }
+      : blocksize(blocksize), chunk_ptr(chunk_ptr), extradata(extradata) {}
 
   uint8_t *operator[](size_t idx)
   {
@@ -93,9 +79,9 @@ public:
     {
       return zeros;
     }
-    if (idx >= blocksize)
-    {
-      return &extradata[idx - blocksize];
+    if constexpr (!Inline) {
+      if (idx >= blocksize)
+        return &extradata[idx - blocksize];
     }
     return &chunk_ptr[idx];
   }
@@ -106,7 +92,7 @@ public:
   }
 
 private:
-  uint8_t *zeros;
+  alignas(SLICE) uint8_t zeros[SLICE] = {};
 };
 
 class PadChunkPtr
@@ -115,28 +101,24 @@ public:
   int blocksize;
   uint8_t *chunk_ptr;
 
-  PadChunkPtr(int blocksize, uint8_t *chunk_ptr)
-      : blocksize(blocksize), chunk_ptr(chunk_ptr)
-  {
-    unimportant = (uint8_t *)aligned_alloc(SLICE, SLICE);
-    _mm256_store_si256((__m256i *)unimportant, _mm256_setzero_si256());
-  }
+  PadChunkPtr(int blocksize, uint8_t *chunk_ptr, uint8_t *pad)
+      : blocksize(blocksize), chunk_ptr(chunk_ptr), pad(pad)
+  {}
 
   uint8_t *operator[](int idx)
   {
     if (idx < 0 || idx >= blocksize)
     {
-      return unimportant;
+      return pad;
     }
     else
     {
-      // return chunk_ptr? &chunk_ptr[idx]: unimportant;
       return &chunk_ptr[idx];
     }
   }
 
 private:
-  uint8_t *unimportant;
+  uint8_t *pad;
 };
 
 int ErasureCodeTsx::init(ErasureCodeProfile &profile, ostream *ss)
@@ -150,12 +132,21 @@ int ErasureCodeTsx::init(ErasureCodeProfile &profile, ostream *ss)
   if (err)
     return err;
 
-  rctx = redisConnect("127.0.0.1", 6379);
-  // rctx = redisAsyncConnect("127.0.0.1", 6379);
-  if (rctx == NULL || rctx->err)
-  {
-    dout(0) << "Error Redis: " << rctx->errstr << dendl;
-    return 1;
+  const auto& mode = profile.try_emplace("mode", "fasttt").first->second;
+  inline_tails = mode == "fasttt";
+  if (inline_tails) {
+    if (g_code_env != CODE_ENVIRONMENT_UTILITY && g_code_env != CODE_ENVIRONMENT_UTILITY_NODOUT)
+      return -EOPNOTSUPP;
+    if (m != 3 || k < 4 || k > DECODE_WINDOW_SIZE || k % 2)
+      return -EINVAL;
+  } else {
+    if (mode != "fasttt-redis" || m != Mval || k > Kval || k < 4 || k % 2)
+      return -EINVAL;
+    rctx = redisConnect("127.0.0.1", 6379);
+    if (!rctx || rctx->err) {
+      dout(0) << "Redis connection failed" << dendl;
+      return -EIO;
+    }
   }
 
   return ErasureCode::init(profile, ss);
@@ -163,23 +154,40 @@ int ErasureCodeTsx::init(ErasureCodeProfile &profile, ostream *ss)
 
 unsigned int ErasureCodeTsx::get_chunk_size(unsigned int object_size) const
 {
-  // return (object_size + k - 1) / k;
-  return (object_size + k - 1) / k;
+  const unsigned bytes = (object_size + k - 1) / k;
+  if (!inline_tails)
+    return bytes;
+  // The original FastTT loops consume complete windows.
+  constexpr unsigned window = ENCODE_WINDOW_SIZE * SLICE;
+  return ((bytes + window - 1) / window) * window;
+}
+
+// Only for a parity output. Never replace or extend a surviving input.
+static uint8_t *global_output(bufferlist& out, unsigned length)
+{
+  if (out.length() != length) {
+    out.clear();
+    out.push_back(buffer::create_aligned(length, SLICE));
+  }
+  return reinterpret_cast<uint8_t *>(out.c_str());
 }
 
 int ErasureCodeTsx::encode_chunks(const set<int> &want_to_encode,
                                   map<int, bufferlist> *encoded)
 {
+  // Select the layout once. The contiguous G path has no per-symbol tail test.
+  return inline_tails ? encode_windows<true>(encoded) : encode_windows<false>(encoded);
+}
 
-  int kval = k;
-  uint8_t *chunks[kval + Mval];
-  for (int i = 0; i < kval + Mval; ++i)
-  {
-    chunks[i] = (uint8_t *)(*encoded)[i].c_str();
-  }
-
-  // const int k = k;
-  int blocksize = (*encoded)[0].length();
+template<bool Inline>
+int ErasureCodeTsx::encode_windows(map<int, bufferlist> *encoded)
+{
+  const int kval = k;
+  const int blocksize = encoded->at(0).length();
+  const int global_size = blocksize + (Inline ? (kval - 1) * SLICE : 0);
+  uint8_t *chunks[kval];
+  for (int i = 0; i < kval; ++i)
+    chunks[i] = reinterpret_cast<uint8_t *>(encoded->at(i).c_str());
 
 #if ENABLE_ENCODE
 
@@ -196,12 +204,13 @@ int ErasureCodeTsx::encode_chunks(const set<int> &want_to_encode,
   const int window_size = ENCODE_WINDOW_SIZE;
   const int windows_num = TOTAL_SLICE_NUM / window_size;
 
-  uint8_t *parity_buffer = (uint8_t *)aligned_alloc(32, 2 * EXTRA_DATA_SIZE);
-  ParityChunkPtr parity1(blocksize, chunks[kval], parity_buffer);
-  ParityChunkPtr parity2(blocksize, chunks[kval + 1]);
-  ParityChunkPtr parity3(blocksize, chunks[kval + 2], parity_buffer + EXTRA_DATA_SIZE);
-
-  // char parity_key[SLICE];
+  alignas(SLICE) uint8_t parity_buffer[2 * EXTRA_DATA_SIZE];
+  if (!Inline && kval < Kval)
+    memset(parity_buffer, 0, sizeof(parity_buffer));
+  ParityChunkPtr<Inline> parity1(global_size, global_output(encoded->at(kval), global_size), parity_buffer);
+  ParityChunkPtr<true> parity2(blocksize, reinterpret_cast<uint8_t *>(encoded->at(kval + 1).c_str()));
+  ParityChunkPtr<Inline> parity3(global_size, global_output(encoded->at(kval + 2), global_size),
+                                parity_buffer + EXTRA_DATA_SIZE);
 
   uint64_t slice_offset_1;
   uint64_t slice_offset_2;
@@ -323,11 +332,11 @@ int ErasureCodeTsx::encode_chunks(const set<int> &want_to_encode,
     // if (window_id == 0) {}
   }
 
-  // memcpy(parity_buffer, parity1.get_extradata(), EXTRA_DATA_SIZE);
-  // memcpy(parity_buffer + EXTRA_DATA_SIZE, parity3.get_extradata(), EXTRA_DATA_SIZE);
-  redisReply *reply = (redisReply *)redisCommand(
-      rctx, "SET %b %b", parity2[0], SLICE, parity_buffer, 2 * EXTRA_DATA_SIZE);
-  freeReplyObject(reply);
+  if constexpr (!Inline) {
+    redisReply *reply = (redisReply *)redisCommand(
+        rctx, "SET %b %b", parity2[0], SLICE, parity_buffer, sizeof(parity_buffer));
+    freeReplyObject(reply);
+  }
 
 #if ENABLE_LOG
   auto encode_end = std::chrono::high_resolution_clock::now();
@@ -381,7 +390,10 @@ int ErasureCodeTsx::decode_chunks(const set<int> &want_to_read,
 #endif
 
   const int kval = k;
-  int blocksize = (*chunks.begin()).second.length();
+  if (chunks.size() < get_data_chunk_count())
+    return -EIO;
+  const int blocksize = chunks.begin()->second.length();
+  const int global_size = blocksize + (inline_tails ? (kval - 1) * SLICE : 0);
   int coding_data_map[Mval] = {0, 0, kval - 1};
   int need_decoded[Mval] = {-1, -1, -1};
   int erasure_data[Mval];
@@ -416,8 +428,11 @@ int ErasureCodeTsx::decode_chunks(const set<int> &want_to_read,
     else
     {
       int parity_idx = i - kval;
-      coding[parity_idx] = (uint8_t *)(*decoded)[i].c_str();
-      if (chunks.find(i) != chunks.end())
+      auto& chunk = decoded->at(i);
+      const bool present = chunks.count(i);
+      coding[parity_idx] = (parity_idx != 1 && !present)
+          ? global_output(chunk, global_size) : reinterpret_cast<uint8_t *>(chunk.c_str());
+      if (present)
       {
         if (retension_coding_count < erasure_data_count)
         {
@@ -453,16 +468,19 @@ int ErasureCodeTsx::decode_chunks(const set<int> &want_to_read,
 
 #if ENABLE_DECODE
 
+  // A G solving data maps to a B-byte D. A missing G maps to its full output.
+  // Off-destination shifts discard their result. One scratch symbol suffices.
+  alignas(SLICE) uint8_t pad[SLICE] = {};
   PadChunkPtr maperasure[3] = {
-      PadChunkPtr(blocksize, maperasure_ptr[0]),
-      PadChunkPtr(blocksize, maperasure_ptr[1]),
-      PadChunkPtr(blocksize, maperasure_ptr[2])};
-  ParityChunkPtr parity[3]{
-      {blocksize, parity_ptr[0]},
+      PadChunkPtr(parity_ptr[0] ? blocksize : global_size, maperasure_ptr[0], pad),
+      PadChunkPtr(blocksize, maperasure_ptr[1], pad),
+      PadChunkPtr(parity_ptr[2] ? blocksize : global_size, maperasure_ptr[2], pad)};
+  ParityChunkPtr<> parity[3]{
+      {global_size, parity_ptr[0]},
       {blocksize, parity_ptr[1]},
-      {blocksize, parity_ptr[2]},
+      {global_size, parity_ptr[2]},
   };
-  char *parity_buffer = (char *)aligned_alloc(32, 2 * EXTRA_DATA_SIZE);
+  alignas(SLICE) uint8_t parity_buffer[2 * EXTRA_DATA_SIZE];
 
   const int TOTAL_SLICE_NUM = blocksize / SLICE;
   const int window_size = DECODE_WINDOW_SIZE;
@@ -537,10 +555,11 @@ int ErasureCodeTsx::decode_chunks(const set<int> &want_to_read,
       const int slice_id_start = window_id * window_size;
       const int slice_id_end = slice_id_start + window_size;
 
-      // compute fusion init by parity
+      // The last valid G symbol is n+k-2, even when its output is a shorter D.
+      const int global_end = min(slice_id_end + kval, TOTAL_SLICE_NUM + kval - 1);
       if (maperasure_ptr[0] != nullptr)
       {
-        for (int slice_id = slice_id_start + kval; slice_id < slice_id_end + kval; slice_id++)
+        for (int slice_id = slice_id_start + kval; slice_id < global_end; slice_id++)
         {
 
           tmp = _mm256_load_si256((__m256i *)parity[0][slice_id * SLICE]);
@@ -558,7 +577,7 @@ int ErasureCodeTsx::decode_chunks(const set<int> &want_to_read,
       }
       if (maperasure_ptr[2] != nullptr)
       {
-        for (int slice_id = slice_id_start + kval; slice_id < slice_id_end + kval; slice_id++)
+        for (int slice_id = slice_id_start + kval; slice_id < global_end; slice_id++)
         {
 
           tmp = _mm256_load_si256((__m256i *)parity[2][slice_id * SLICE]);
@@ -712,27 +731,13 @@ int ErasureCodeTsx::decode_chunks(const set<int> &want_to_read,
       }
     }
 
-    if (window_id == 1)
+    if (!inline_tails && window_id == 1)
     {
-      // mxx1 = _mm256_setzero_si256();
-      // char *parity_key = (char *)aligned_alloc(32, SLICE);
-      // for (int i = 0; i < k; i++)
-      // {
-      //   tmp = _mm256_load_si256((__m256i *)&data[i][0]);
-      //   mxx1 = _mm256_xor_si256(mxx1, tmp);
-      // }
-      // _mm256_store_si256((__m256i *)parity_key, mxx1);
-
-      // redisReply *reply = (redisReply *)redisCommand(
-      //     rctx, "GET %b", parity_key, SLICE);
       redisReply *reply = (redisReply *)redisCommand(
           rctx, "GET %b", &coding[1][0], SLICE);
       memcpy(parity_buffer, reply->str, reply->len);
-
-      parity[0].set_extradata((uint8_t *)(parity_buffer));
-
-      parity[2].set_extradata((uint8_t *)(parity_buffer + EXTRA_DATA_SIZE));
-
+      parity[0].set_extradata(parity_buffer);
+      parity[2].set_extradata(parity_buffer + EXTRA_DATA_SIZE);
       freeReplyObject(reply);
     }
   }
@@ -780,8 +785,6 @@ int ErasureCodeTsx::decode_chunks(const set<int> &want_to_read,
 
 #endif
 
-  free(parity_buffer);
-
   return 0;
 
 #else // ENABLE_DECODE
@@ -793,154 +796,18 @@ int ErasureCodeTsx::decode_chunks(const set<int> &want_to_read,
 
 int ErasureCodeTsx::decode_one_data_chunk(uint8_t **data, uint8_t *coding, int blocksize, int erasure_idx)
 {
-  const int TOTAL_SLICE_NUM = blocksize / SLICE;
-  const int kval = k;
-  const int UNROLL = 4;
-
-  __m256i sum[UNROLL];
-  __m256i tmp[UNROLL];
-
-  uint8_t *tmp_ptr = data[erasure_idx];
+  auto* output = data[erasure_idx];
   data[erasure_idx] = coding;
-  coding = tmp_ptr;
-
-  int slice_id = 0;
-  int slice_offset[UNROLL];
-  // Unrolled loop
-  for (; slice_id + UNROLL - 1 < TOTAL_SLICE_NUM; slice_id += UNROLL)
-  {
-    for (int u = 0; u < UNROLL; ++u)
-      slice_offset[u] = (slice_id + u) << SLICE_EXP;
-
-    // Load first data chunk for each unrolled iteration
-    for (int u = 0; u < UNROLL; ++u)
-      sum[u] = _mm256_load_si256((__m256i *)&data[0][slice_offset[u]]);
-
-    // XOR with remaining data chunks
-    for (int data_idx = 1; data_idx < kval; data_idx++)
-    {
-      for (int u = 0; u < UNROLL; ++u)
-      {
-        tmp[u] = _mm256_load_si256((__m256i *)&data[data_idx][slice_offset[u]]);
-      }
-      for (int u = 0; u < UNROLL; ++u)
-      {
-        sum[u] = _mm256_xor_si256(sum[u], tmp[u]);
-      }
-    }
-
-    // Store result
-    for (int u = 0; u < UNROLL; ++u)
-    {
-      // _mm256_stream_si256((__m256i *)&coding[slice_offset[u]], sum[u]);
-      _mm256_store_si256((__m256i *)&coding[slice_offset[u]], sum[u]);
-    }
-  }
-
-  // Handle remaining slices
-  for (; slice_id < TOTAL_SLICE_NUM; ++slice_id)
-  {
-    int offset = slice_id << SLICE_EXP;
-    __m256i sum1 = _mm256_load_si256((__m256i *)&data[0][offset]);
-    for (int data_idx = 1; data_idx < kval; data_idx++)
-    {
-      __m256i tmp1 = _mm256_load_si256((__m256i *)&data[data_idx][offset]);
-      sum1 = _mm256_xor_si256(sum1, tmp1);
-    }
-    // _mm256_stream_si256((__m256i *)&coding[offset], sum1);
-    _mm256_store_si256((__m256i *)&coding[offset], sum1);
-  }
-
+  fasttt::xor_columns(data, k, blocksize / SLICE, output);
   return 0;
 }
 
-// int ErasureCodeTsx::decode_one_data_chunk(uint8_t **data, uint8_t *coding, int blocksize, int erasure_idx)
-// {
-//   const int TOTAL_SLICE_NUM = blocksize / SLICE;
-//   const int kval = k;
-
-//   __m256i sum;
-//   __m256i tmp;
-
-//   uint8_t *tmp_ptr = data[erasure_idx];
-//   data[erasure_idx] = coding;
-//   coding = tmp_ptr;
-
-//   // Process all slices
-//   for (int slice_id = 0; slice_id < TOTAL_SLICE_NUM; ++slice_id)
-//   {
-//     int offset = slice_id << SLICE_EXP;
-//     sum = _mm256_load_si256((__m256i *)&data[0][offset]);
-
-//     // XOR with remaining data chunks
-//     for (int data_idx = 1; data_idx < kval; data_idx++)
-//     {
-//       tmp = _mm256_load_si256((__m256i *)&data[data_idx][offset]);
-//       sum = _mm256_xor_si256(sum, tmp);
-//     }
-
-//     // Store result
-//     _mm256_stream_si256((__m256i *)&coding[offset], sum);
-//     // _mm256_store_si256((__m256i *)&coding[offset], sum);
-//   }
-
-//   return 0;
-// }
-
 int ErasureCodeTsx::reencode_one_coding_chunk(uint8_t **data, uint8_t *coding, int blocksize, int slice_delta)
 {
+  const int n = blocksize / SLICE;
   if (slice_delta == 0)
-  {
-    uint8_t *tmp_ptr = data[0];
-    data[0] = coding;
-    coding = tmp_ptr;
-    return decode_one_data_chunk(data, coding, blocksize, 0);
-  }
-  else if (slice_delta == -1)
-  {
-    const int kval = k;
-    __m256i sum, tmp;
-    for (int slice_id = 0; slice_id < kval - 1; slice_id++)
-    {
-      sum = _mm256_load_si256((__m256i *)data[0]);
-      data[0] += SLICE;
-      for (int data_idx = 1; data_idx <= slice_id; data_idx++)
-      {
-        tmp = _mm256_load_si256((__m256i *)data[data_idx]);
-        data[data_idx] += SLICE;
-        sum = _mm256_xor_si256(sum, tmp);
-      }
-      _mm256_stream_si256((__m256i *)coding, sum);
-      coding += SLICE;
-    }
-
-    uint8_t *tmp_ptr = data[0];
-    data[0] = coding;
-    coding = tmp_ptr;
-    return decode_one_data_chunk(data, coding, blocksize - ((kval - 1) << SLICE_EXP), 0);
-  }
-  else if (slice_delta == 1)
-  {
-    const int kval = k;
-    __m256i sum, tmp;
-    for (int slice_id = 0; slice_id < kval - 1; slice_id++)
-    {
-      sum = _mm256_load_si256((__m256i *)data[kval - 1]);
-      data[kval - 1] += SLICE;
-      for (int data_idx = kval - 2; data_idx >= kval - 1 - slice_id; data_idx--)
-      {
-        tmp = _mm256_load_si256((__m256i *)data[data_idx]);
-        data[data_idx] += SLICE;
-        sum = _mm256_xor_si256(sum, tmp);
-      }
-      _mm256_stream_si256((__m256i *)coding, sum);
-      coding += SLICE;
-    }
-
-    uint8_t *tmp_ptr = data[0];
-    data[0] = coding;
-    coding = tmp_ptr;
-    return decode_one_data_chunk(data, coding, blocksize - ((kval - 1) << SLICE_EXP), 0);
-  }
+    fasttt::xor_columns(data, k, n, coding);
+  else
+    fasttt::rebuild_global(data, k, n, slice_delta < 0, coding, inline_tails);
   return 0;
 }

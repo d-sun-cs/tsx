@@ -176,7 +176,7 @@ add_library(ec_tsx_lrc SHARED
   $<TARGET_OBJECTS:crush_objs>
   ${CMAKE_SOURCE_DIR}/src/common/str_map.cc)
 target_include_directories(ec_tsx_lrc PRIVATE "${HIREDIS_INCLUDE_DIR}")
-target_compile_options(ec_tsx_lrc PRIVATE -mavx2)
+target_compile_options(ec_tsx_lrc PRIVATE -mavx2 -O3)
 target_link_libraries(ec_tsx_lrc json_spirit ${HIREDIS_LIB})
 set_target_properties(ec_tsx_lrc PROPERTIES INSTALL_RPATH "")
 install(TARGETS ec_tsx_lrc DESTINATION ${erasure_plugin_dir})

@@ -13,6 +13,8 @@
 | G+ | Dj 向后移 j 个符号 | G+ → D0。在 D0 槽里代入、消元 |
 | G− | Dj 向后移 7−j 个符号 | G− → G−。累加幸存数据和刚修出的数据 |
 
+导览跟随脚本的正确性检查，包含公开接口和选片。默认测速直接调用分片函数，无需 Redis，输出提前分配。想看两次执行的区别，见第 06 段的「默认测速如何复用长片」。
+
 核心流程第 6 步从 `coding_benchmark_lrc.sh` 的 `local-and-joint` 开始解码。只想看解码细节，直接从第 03 段进入。**03 到 05 是同一次调用**，第 06 段才换请求。
 
 | 顺序 | 问题 | 读完时程序走到哪里 |
@@ -22,7 +24,7 @@
 | [03 四份校验怎样选片](../.tours/fasttt-lrc-details-03-parity-selection.tour) | 哪份校验独立工作，哪份参与联立 | `recovery.target` 定下四行目标，benchmark 取得八个读片 |
 | [04 绑定输出与代入幸存数据](../.tours/fasttt-lrc-details-04-maperasure.tour) | 局部输出和联合方程如何分开 | 第 5～10 步把 D4 交给 `local[1]`，其余三行交给 `maperasure`。第 17～21 步准备校验初值，第 22～24 步跟 D2[2] 进入三行 |
 | [05 局部求解与全局消元](../.tours/fasttt-lrc-details-05-two-tone.tour) | D4、D0、D1 各在何时补进 G− | 第 1～3 步看组 1 如何按列求出 D4[4]、只写一次并补入两份 G。第 12 步核对 G−[7] 的八项，最终比对四个目标 |
-| [06 其他擦除如何走同一流程](../.tours/fasttt-lrc-details-06-other-erasures.tour) | 换了擦除，哪几行改变 | 1～7 步看纯局部和补 G，其中第 4、5 步看中间窗口的四输入展开。8～12 步看缺 L、反向解、三片和四片，13～15 步追踪中间窗口和 D0[7] 的读写，16～18 步看拒绝、重选与测试 |
+| [06 其他擦除如何走同一流程](../.tours/fasttt-lrc-details-06-other-erasures.tour) | 换了擦除，哪几行改变 | 1～2 步看局部修复，3～5 步跟入两版共用的单 G 垂直遍历。6～10 步看混合修复、双 G 和校验全丢，11～15 步看缺 L、反向解、三片和四片，16～18 步追踪窗口内读写，19～22 步看拒绝、重选、预分配与验证 |
 
 每步开头标出标题和调用路径。跨文件时用 `↳`，结构体注明首次使用和定义位置。段内用 **Next / Previous**。段尾用 **Next Tour** 顺接，首步也可用 **Previous Tour** 回到上一段开头。正文同名链接可跳到专题，顺读时无需点击。[CodeTour 导览接续](https://github.com/microsoft/codetour/blob/main/README.md#linking-tours) · [步骤引用](https://github.com/microsoft/codetour/blob/main/README.md#tour-references)
 

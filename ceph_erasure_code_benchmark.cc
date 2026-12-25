@@ -72,8 +72,12 @@ int ErasureCodeBench::setup(int argc, char** argv) {
      "select inputs with minimum_to_decode before each decode (whole shards)")
     ("decode-only-erased", po::bool_switch()->default_value(false),
      "request only erased shards; exhaustive mode already does this")
+    ("public", po::bool_switch(),
+     "time public encode/decode, including Ceph allocation and output growth")
+    ("preallocate", po::bool_switch(),
+     "require reusable outputs (default for inline TSX, TSX-LRC, ISA and Jerasure encode or fixed --erased)")
     ("verify", po::bool_switch()->default_value(false),
-     "compare decoded targets with original bytes (included in timing)")
+     "check recovered bytes during public decode, or output bytes and reuse after preallocated timing")
     ("erasures,e", po::value<int>()->default_value(1),
      "number of erasures when decoding")
     ("erased", po::value<vector<int> >(),
@@ -177,7 +181,21 @@ int ErasureCodeBench::setup(int argc, char** argv) {
     return -EINVAL;
   }
 
+  // Only fixed inputs and outputs can be reused throughout a timed run.
+  const bool fasttt = plugin == "tsx" || plugin == "tsx_lrc";
+  const bool redis = fasttt && profile.count("mode") && profile.at("mode") == "fasttt-redis";
+  const bool fixed = workload == "encode" || !erased.empty();
+  const bool require_preallocated = vm["preallocate"].as<bool>();
+  preallocate = !vm["public"].as<bool>() && !redis && fixed &&
+                !use_minimum && !exhaustive_erasures &&
+                (fasttt || plugin == "isa" || plugin == "jerasure" || require_preallocated);
+  if (require_preallocated && !preallocate) {
+    cerr << "--preallocate requires encode or fixed --erased, without --public, Redis, selection or exhaustive mode" << endl;
+    return -EINVAL;
+  }
   verbose = vm.count("verbose") > 0 ? true : false;
+  if (verbose)
+    cout << "timing=" << (preallocate ? "preallocated" : "public") << endl;
 
   return 0;
 }
@@ -208,6 +226,65 @@ static void prepare_input(bufferlist& in, int size, const string& pattern,
   in.rebuild_aligned(ErasureCode::SIMD_ALIGN);
 }
 
+// Use the actual encoded lengths, including any Shift-XOR tails. Only the
+// output buffers are new. No reference parity or lost data is passed as input.
+int ErasureCodeBench::run_preallocated(ErasureCodeInterfaceRef code,
+                                      const map<int, bufferlist>& encoded)
+{
+  const bool encoding = workload == "encode";
+  set<int> targets, want;
+  if (!encoding)
+    targets.insert(erased.begin(), erased.end());
+  map<int, bufferlist> inputs, work;
+  map<int, const char*> output_addresses;
+  for (const auto& [id, shard] : encoded) {
+    if (encoding)
+      want.insert(id);
+    if (encoding && id >= static_cast<int>(code->get_data_chunk_count()))
+      targets.insert(id);
+    if (targets.count(id)) {
+      work[id].push_back(ceph::buffer::create_aligned(shard.length(), ErasureCode::SIMD_ALIGN));
+      if (verify)
+        output_addresses[id] = work.at(id).c_str();
+      if (verbose)
+        cout << "preallocated id=" << id << " bytes=" << shard.length() << endl;
+    } else {
+      work[id] = shard;
+      inputs[id] = shard;
+    }
+  }
+
+  // Prime the same buffers used for timing. Verification remains outside the timer.
+  auto run_once = [&]() {
+    return encoding ? code->encode_chunks(want, &work)
+                    : code->decode_chunks(targets, inputs, &work);
+  };
+  int r = run_once();
+  if (r)
+    return r;
+  const auto start = ceph_clock_now();
+  for (int i = 0; i < max_iterations; ++i) {
+    r = run_once();
+    if (r)
+      return r;
+  }
+  const auto elapsed = ceph_clock_now() - start;
+  if (verify) {
+    for (int id : targets) {
+      if (!work.count(id) || !work.at(id).contents_equal(encoded.at(id))) {
+        cerr << "preallocated output mismatch for shard " << id << endl;
+        return -EIO;
+      }
+      if (work.at(id).c_str() != output_addresses.at(id)) {
+        cerr << "preallocated output replaced for shard " << id << endl;
+        return -EIO;
+      }
+    }
+  }
+  cout << elapsed << "\t" << (max_iterations * (in_size / 1024)) << endl;
+  return 0;
+}
+
 int ErasureCodeBench::encode()
 {
   ErasureCodePluginRegistry &instance = ErasureCodePluginRegistry::instance();
@@ -231,6 +308,13 @@ int ErasureCodeBench::encode()
     cout << "layout data_chunks=" << erasure_code->get_data_chunk_count()
          << " coding_chunks=" << erasure_code->get_coding_chunk_count()
          << " total_chunks=" << erasure_code->get_chunk_count() << endl;
+  }
+  if (preallocate) {
+    map<int, bufferlist> reference;
+    code = erasure_code->encode(want_to_encode, in, &reference);
+    if (code)
+      return code;
+    return run_preallocated(erasure_code, reference);
   }
   utime_t begin_time = ceph_clock_now();
   for (int i = 0; i < max_iterations; i++) {
@@ -414,6 +498,9 @@ int ErasureCodeBench::decode()
     cerr << "encode did not return every requested shard" << endl;
     return -EIO;
   }
+
+  if (preallocate)
+    return run_preallocated(erasure_code, encoded);
 
   set<int> want_to_read = want_to_encode;
 

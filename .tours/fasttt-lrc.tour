@@ -9,7 +9,7 @@
       "title": "发起编码",
       "file": "ceph_erasure_code_benchmark.cc",
       "pattern": "^    code = erasure_code->encode\\(want_to_encode, in, &encoded\\);$",
-      "description": "## 发起编码\n\n**调用路径 · 编码 · 发起请求**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`\n\n本轮用默认 `8` 个数据片，生成 `2` 个全局校验片和 `2` 个局部校验片。benchmark 先按 profile 创建 `tsx_lrc`，按 `-s` 构造原始输入 `in`。`want_to_encode={0,…,11}` 指明要交回全部 `12` 片，`encoded` 是按片号填充的输出表。\n\n沿一条请求从头看到尾。编码时先认清四份校验各自用了哪些数据。解码时固定丢失 D0、D1、D4 和 G−，再看哪份校验提供方程、哪份校验需要重建。"
+      "description": "## 发起编码\n\n**调用路径 · 编码 · 发起请求**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`\n\n本轮用默认 `8` 个数据片，生成 `2` 个全局校验片和 `2` 个局部校验片。benchmark 先按 profile 创建 `tsx_lrc`，按 `-s` 构造原始输入 `in`。`want_to_encode={0,…,11}` 指明要交回全部 `12` 片，`encoded` 是按片号填充的输出表。\n\n沿一条请求从头看到尾。编码时先认清四份校验各自用了哪些数据。解码时固定丢失 D0、D1、D4 和 G−，再看哪份校验提供方程、哪份校验需要重建。\n\n主线跟随脚本的正确性检查，能看到 Ceph 怎样分片、选片和分配输出。默认测速先准备好这些缓冲，直接反复调分片函数。要连公开接口一起计时可用 `--public`。"
     },
     {
       "title": "基类切片并分配",

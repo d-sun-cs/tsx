@@ -50,6 +50,10 @@ class ErasureCodeBench {
   bool use_minimum;
   bool decode_only_erased;
   bool verify;
+  bool preallocate;
+
+  int run_preallocated(ErasureCodeInterfaceRef code,
+                       const std::map<int, ceph::buffer::list>& encoded);
 
   ceph::ErasureCodeProfile profile;
 

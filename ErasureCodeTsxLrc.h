@@ -159,7 +159,7 @@ private:
   Contribution destinations(int data) const;
   void decode_windows();
   void solve_local_vertical(int group) const;
-  void rebuild_global_vertical(int row) const;
+  void rebuild_global_vertical(int row);
   void substitute_horizontal(int group, std::size_t begin, std::size_t end) const;
   void substitute_vertical(int group, std::size_t begin, std::size_t end) const;
   void two_tone_elimination(std::size_t begin, std::size_t end) const;

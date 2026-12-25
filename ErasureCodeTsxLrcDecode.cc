@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 #include "ErasureCodeTsxLrc.h"
+#include "FastTTVertical.h"
 
 #include <cerrno>
 #include <cstring>
@@ -125,6 +126,12 @@ int ErasureCodeTsxLrc::decode_chunks(const set<int>& want, const Chunks& chunks,
     }
   }
 
+  // All four checks missing: the surviving data are exactly the encoder input.
+  if (recovery.target[GPlus] == layout.k && recovery.target[GMinus] == layout.k + 1 &&
+      recovery.target[L0] == layout.local_id(0) && recovery.target[L1] == layout.local_id(1)) {
+    return encode_chunks(want, decoded);
+  }
+
   const auto& first = *chunks.begin();
   const unsigned tail = !tails.enabled() && layout.is_global(first.first) ? layout.tail_bytes : 0;
   chunk_bytes = first.second.length() - tail;
@@ -240,26 +247,7 @@ void ErasureCodeTsxLrc::solve_local_vertical(int group) const
   char* output = local[group].output;
   const int count = layout.group_size();
   const size_t size = chunk_bytes;
-  if (count == 4) {
-    const auto* a = src[0];
-    const auto* b = src[1];
-    const auto* c = src[2];
-    const auto* d = src[3];
-    #pragma GCC unroll 4
-    for (size_t t = 0; t < size; t += shift_bytes) {
-      const auto ab = _mm256_xor_si256(load_symbol(a + t), load_symbol(b + t));
-      const auto cd = _mm256_xor_si256(load_symbol(c + t), load_symbol(d + t));
-      store_symbol(output + t, _mm256_xor_si256(ab, cd));
-    }
-    return;
-  }
-  for (size_t t = 0; t < size; t += shift_bytes) {
-    auto sum = load_symbol(src[0] + t);
-    for (int i = 1; i < count; ++i) {
-      sum = _mm256_xor_si256(sum, load_symbol(src[i] + t));
-    }
-    store_symbol(output + t, sum);
-  }
+  fasttt::xor_columns(src, count, size / shift_bytes, output);
 }
 
 template<bool CheckEdges>
@@ -272,19 +260,10 @@ inline void ErasureCodeTsxLrc::MappedParity::add(size_t t, ptrdiff_t shift, __m2
 }
 
 // One missing G and no local task: each input has exactly one destination.
-void ErasureCodeTsxLrc::rebuild_global_vertical(int row) const
+void ErasureCodeTsxLrc::rebuild_global_vertical(int row)
 {
-  const int n = chunk_bytes / shift_bytes;
-  const int k = layout.k;
-  char* output = maperasure[row].output;
-  for (int t = 0; t < n + k - 1; ++t) {
-    auto sum = _mm256_setzero_si256();
-    for (int shift = max(0, t - n + 1); shift < min(k, t + 1); ++shift) {
-      const int data = row == GPlus ? shift : k - 1 - shift;
-      sum = _mm256_xor_si256(sum, load_symbol(sources[data] + (t - shift) * shift_bytes));
-    }
-    store_symbol(output + t * shift_bytes, sum);
-  }
+  fasttt::rebuild_global(sources.data(), layout.k, chunk_bytes / shift_bytes,
+                         row == GPlus, maperasure[row].output, true);
 }
 
 inline void ErasureCodeTsxLrc::MappedParity::initialize(size_t begin, size_t end) const
@@ -299,6 +278,7 @@ inline void ErasureCodeTsxLrc::MappedParity::initialize(size_t begin, size_t end
   }
   size_t pos = begin;
   const size_t main_end = min(end, input.main_size > pivot ? input.main_size - pivot : 0);
+  #pragma GCC unroll 4
   for (; pos < main_end; pos += shift_bytes) {
     store_symbol(output + pos, load_symbol(input.main + pivot + pos));
   }

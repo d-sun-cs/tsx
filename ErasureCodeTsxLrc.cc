@@ -189,7 +189,7 @@ void ErasureCodeTsxLrc::write_parities(Chunks& work) const
 
 int ErasureCodeTsxLrc::init(ErasureCodeProfile& profile, ostream* ss)
 {
-  const auto& mode = profile["mode"];
+  const auto& mode = profile.try_emplace("mode", "fasttt").first->second;
   if (mode != "fasttt" && mode != "fasttt-redis") {
     *ss << "tsx_lrc requires mode=fasttt or mode=fasttt-redis";
     return -EINVAL;

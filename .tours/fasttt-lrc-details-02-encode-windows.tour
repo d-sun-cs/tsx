@@ -14,7 +14,7 @@
       "title": "编码为什么可以按相邻片配对",
       "file": "ErasureCodeTsxLrc.cc",
       "pattern": "^void ErasureCodeTsxLrc::write_parities\\(Chunks& work\\) const$",
-      "description": "## 编码为什么可以按相邻片配对\n\n**调用路径 · 编码 · 进入编码内核**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`\n\n编码输入是完整的 D0～D7，相邻片对的编号、正反移位和所在组均已确定，因此可以复用前一轮符号计算相邻贡献（NMA）。`write_parities` 每次都同时写两份 G 和两份 L。\n\n解码时可用的输入随缺片位置变化。它按每个幸存片自己的编号直接代入，连两份 G 同缺也走这条路。参见 [双 G 重建走哪条路径][FastTT-LRC 06 其他擦除如何走同一流程#7]。"
+      "description": "## 编码为什么可以按相邻片配对\n\n**调用路径 · 编码 · 进入编码内核**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`\n\n编码输入是完整的 D0～D7，相邻片对的编号、正反移位和所在组均已确定，因此可以复用前一轮符号计算相邻贡献（NMA）。`write_parities` 每次都同时写两份 G 和两份 L。\n\n解码时可用的输入随缺片位置变化。它按每个幸存片自己的编号直接代入，仅缺两份 G 时也走这条路。若四份校验全缺，全部输出都要重写，就能直接复用编码器。参见 [双 G 重建走哪条路径][FastTT-LRC 06 其他擦除如何走同一流程#9]。"
     },
     {
       "title": "为什么 G 要多留尾部",

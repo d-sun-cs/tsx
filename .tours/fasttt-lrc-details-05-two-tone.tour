@@ -20,7 +20,7 @@
       "title": "一份 D4 同时补方程和新校验",
       "file": "ErasureCodeTsxLrcDecode.cc",
       "pattern": "^      contribute\\(repair\\.missing, t, sum\\);$",
-      "description": "## 一份 D4 同时补方程和新校验\n\n**调用路径 · 解码 · 同一份 D4 的三个去向**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()` → `substitute_vertical()`\n\n`store_symbol` 把 `sum` 写到 D4[4] 的最终地址。紧接着 `contribute(0,t,sum)` 复用同一个值，按 `first+0=4` 计算数据片的两个移位。\n\n| 方向 | 位置 | 作用 |\n| --- | --- | --- |\n| G+ | `4+4=8` | 从 D0 槽下标 8 消去 D4[4] |\n| G− | `4+(7−4)=7` | 将 D4[4] 加入新 G−[7] |\n\nD4 每个符号只写一次。若本组重建 L1，`missing=-1`，四份数据已各自送给 G，此时只写 L1。到第二窗，四输入可以直接展开，见 [D2 和 G+ 同缺时怎样共用输入][FastTT-LRC 06 其他擦除如何走同一流程#4]。"
+      "description": "## 一份 D4 同时补方程和新校验\n\n**调用路径 · 解码 · 同一份 D4 的三个去向**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()` → `substitute_vertical()`\n\n`store_symbol` 把 `sum` 写到 D4[4] 的最终地址。紧接着 `contribute(0,t,sum)` 复用同一个值，按 `first+0=4` 计算数据片的两个移位。\n\n| 方向 | 位置 | 作用 |\n| --- | --- | --- |\n| G+ | `4+4=8` | 从 D0 槽下标 8 消去 D4[4] |\n| G− | `4+(7−4)=7` | 将 D4[4] 加入新 G−[7] |\n\nD4 每个符号只写一次。若本组重建 L1，`missing=-1`，四份数据已各自送给 G，此时只写 L1。到第二窗，四输入可以直接展开，见 [D2 和 G+ 同缺时怎样共用输入][FastTT-LRC 06 其他擦除如何走同一流程#6]。"
     },
     {
       "title": "为什么有些位置要等下一窗",

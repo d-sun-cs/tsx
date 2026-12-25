@@ -162,7 +162,7 @@ static bool enough_equations(const set<int>& erased)
 
 static void test_fasttt(const string& directory)
 {
-  auto code = load(directory, {{"mode", "fasttt"}});
+  auto code = load(directory, {});
   check(code->get_profile().at("mode") == "fasttt", "mode identity lost");
   check(code->get_data_chunk_count() == 8 && code->get_chunk_count() == 12 &&
         code->get_coding_chunk_count() == 4, "incorrect 8+2+2 layout");
@@ -439,7 +439,7 @@ static void test_variable_layout(const string& directory, const string& mode, co
       repair(code, encoded, {k,k+1,k+2,k+3}, true, all_ids(k));
 
       // Short shards, shifted boundaries, and partial 16-symbol windows.
-      for (int symbols : {1, 3, 4, 5, 15, 16, 17, 31, 32, 33, 129}) {
+      for (int symbols : {1, 3, 4, 5, 15, 16, 17, 31, 32, 33, 129, k-1, k, k+3, k+4}) {
         string sample(k * symbols * 32, '\0');
         for (char& byte : sample) {
           byte = static_cast<char>(rng());
@@ -448,6 +448,9 @@ static void test_variable_layout(const string& directory, const string& mode, co
         input.append(sample);
         Chunks stripe;
         check(code->encode(all_ids(k+4), input, &stripe) == 0, "mixed repair setup");
+        // 0, 1, 4 and 5 full columns exercise both edges and the unrolled loop.
+        repair(code, stripe, {k}, true, all_ids(k));
+        repair(code, stripe, {k+1}, true, all_ids(k));
         const int half = k / 2;
         repair(code, stripe, {0, 1}, true);
         repair(code, stripe, {k-2, k-1}, true);
@@ -490,6 +493,7 @@ int main(int argc, char** argv)
   try {
     const string directory = g_conf().get_val<string>("erasure_code_dir");
     if (check_daemon) {
+      load(directory, {}, -EOPNOTSUPP);
       load(directory, {{"mode", "fasttt"}}, -EOPNOTSUPP);
       load(directory, {{"mode", "fasttt-redis"}}, -EOPNOTSUPP);
       cout << "PASS tsx_lrc daemon profile: both FastTT modes rejected" << endl;
@@ -500,7 +504,6 @@ int main(int argc, char** argv)
       test_variable_layout(directory, "fasttt-redis", port);
       return 0;
     }
-    load(directory, {}, -EINVAL);
     load(directory, {{"mode","unknown"}}, -EINVAL);
     load(directory, {{"mode","scaffold"}}, -EINVAL);
     load(directory, {{"mode","fasttt-redis"}, {"redis-port","65536"}}, -EINVAL);

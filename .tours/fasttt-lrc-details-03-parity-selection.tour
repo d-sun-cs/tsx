@@ -8,7 +8,7 @@
       "title": "固定 D0、D1、D4、G− 同缺",
       "file": "coding_benchmark_lrc.sh",
       "pattern": "^measure local-and-joint decode 8 0 1 4 9$",
-      "description": "## 固定 D0、D1、D4、G− 同缺\n\n**调用路径 · 选片 · 先看整条路线**  \n`coding_benchmark_lrc.sh` → `measure` → `ceph_erasure_code_benchmark_tsx`\n\n第 01、02 段已经算出四份校验。从这里到第 05 段只走脚本 `local-and-joint` 这一笔。\n\n- 第 03 段用片号决定每份校验的任务。\n- 第 04 段绑定实际内存，代入已知数据。\n- 第 05 段求 D4、D0、D1，并同时写好 G−。\n\n`measure` 后面的 `8` 是脚本期望的读片数。后四个数才是擦除编号。默认 `k=8`，G+、G−、L0、L1 依次为 8、9、10、11。"
+      "description": "## 固定 D0、D1、D4、G− 同缺\n\n**调用路径 · 选片 · 先看整条路线**  \n`coding_benchmark_lrc.sh` → `measure` → `ceph_erasure_code_benchmark_tsx`\n\n第 01、02 段已经算出四份校验。从这里到第 05 段只走脚本 `local-and-joint` 这一笔。\n\n- 第 03 段用片号决定每份校验的任务。\n- 第 04 段绑定实际内存，代入已知数据。\n- 第 05 段求 D4、D0、D1，并同时写好 G−。\n\n`measure` 后面的 `8` 是脚本期望的读片数。后四个数才是擦除编号。默认 `k=8`，G+、G−、L0、L1 依次为 8、9、10、11。\n\n先跟 `measure` 里的随机校验。这一遍用 `--use-minimum`，能看到选片。默认计时直接交给插件全部幸存片。本例恰好两次都是八片。"
     },
     {
       "title": "want 从哪些片号得来",

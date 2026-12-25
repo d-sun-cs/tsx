@@ -116,7 +116,7 @@
       "title": "幸存的 G 从对齐处复制",
       "file": "ErasureCodeTsxLrcDecode.cc",
       "pattern": "^    store_symbol\\(output \\+ pos, load_symbol\\(input\\.main \\+ pivot \\+ pos\\)\\);$",
-      "description": "## 幸存的 G 从对齐处复制\n\n**调用路径 · 解码 · 数据槽的初值**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()` → `MappedParity::initialize()`\n\n本例 `pivot=0`，将 G+ 的前 23 个符号拷入 D0 槽。从这一刻起，后续计算只改 D0，G+ 的原文保持只读。\n\n`main_end` 是能从主缓冲取到的右端。默认片内模式可直接读完整 G。若用 Redis 且取数越过主片，下面的循环从 `input.tail` 中接着取，偏移减去主片长度。"
+      "description": "## 幸存的 G 从对齐处复制\n\n**调用路径 · 解码 · 数据槽的初值**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()` → `MappedParity::initialize()`\n\n本例 `pivot=0`，将 G+ 的前 23 个符号拷入 D0 槽。从这一刻起，后续计算只改 D0，G+ 的原文保持只读。\n\n`main_end` 是能从主缓冲取到的右端。默认片内模式可直接读完整 G。若用 Redis 且取数越过主片，下面的循环从 `input.tail` 中接着取，偏移减去主片长度。\n\n主区循环每次拷一个 32 B 符号，`#pragma GCC unroll 4` 允许编译器一次展开四次。没有把数据先放进临时片，也不会为了凑满四次而多读窗尾。"
     },
     {
       "title": "重建的 G 从零开始",
@@ -146,7 +146,7 @@
       "title": "D1 槽现在还缺什么",
       "file": "ErasureCodeTsxLrcDecode.cc",
       "pattern": "^          xor_symbol\\(sum \\+ t, value\\);$",
-      "description": "## D1 槽现在还缺什么\n\n**调用路径 · 解码 · 组 0 的代入结果**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()` → `substitute_horizontal()`\n\n`sum` 指向 D1 槽。按相同下标依次消去 D2 和 D3 后，里面的内容变成\n\n```text\nL0[t] ⊕ D2[t] ⊕ D3[t] = D0[t] ⊕ D1[t]\n```\n\n这两个未知量留给 **Elim**，组 1 的 D4～D7 不属于 L0，不会再更新这个槽。回到 `decode_windows`，**Next Tour** 继续同一窗的组 1。中间窗口走的无边界检查循环见 [中间窗口提前选定目标行][FastTT-LRC 06 其他擦除如何走同一流程#13]。"
+      "description": "## D1 槽现在还缺什么\n\n**调用路径 · 解码 · 组 0 的代入结果**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()` → `substitute_horizontal()`\n\n`sum` 指向 D1 槽。按相同下标依次消去 D2 和 D3 后，里面的内容变成\n\n```text\nL0[t] ⊕ D2[t] ⊕ D3[t] = D0[t] ⊕ D1[t]\n```\n\n这两个未知量留给 **Elim**，组 1 的 D4～D7 不属于 L0，不会再更新这个槽。回到 `decode_windows`，**Next Tour** 继续同一窗的组 1。中间窗口走的无边界检查循环见 [中间窗口提前选定目标行][FastTT-LRC 06 其他擦除如何走同一流程#16]。"
     }
   ]
 }

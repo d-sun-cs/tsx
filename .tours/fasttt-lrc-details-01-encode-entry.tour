@@ -8,7 +8,7 @@
       "title": "从脚本传入一次编码",
       "file": "coding_benchmark_lrc.sh",
       "pattern": "^base=\\(taskset -c ",
-      "description": "## 从脚本传入一次编码\n\n**调用路径 · 编码 · 准备参数**  \n`coding_benchmark_lrc.sh` → 脚本入口\n\n这一段从一轮默认编码跟到 `encode_chunks` 的调用点。脚本向实验版 benchmark 传 `-p tsx_lrc`、`-P k=8 -P m=2 -P locality=4` 和 `-s 16777216`（每片 2 MiB）。`setup` 把 `-P` 解析成 profile，把 `-s` 保存为原始输入字节数。沿 `-w encode` 进入 benchmark。"
+      "description": "## 从脚本传入一次编码\n\n**调用路径 · 编码 · 准备参数**  \n`coding_benchmark_lrc.sh` → 脚本入口\n\n这一段从脚本的一次随机输入校验跟到 `encode_chunks` 的调用点。脚本向实验版 benchmark 传 `-p tsx_lrc`、`-P k=8 -P m=2 -P locality=4` 和 `-s 16777216`（每片 2 MiB）。`setup` 把 `-P` 解析成 profile，把 `-s` 保存为原始输入字节数。沿 `-w encode` 进入 benchmark。\n\n脚本把校验与计时分开。这里的 `base` 走公开接口，后面能看到基类切片和分配。默认计时用 `timing`，先做一次参考编码，按实际长度备好输出。详见 [默认测速如何复用长片][FastTT-LRC 06 其他擦除如何走同一流程#21]。"
     },
     {
       "title": "由 benchmark 加载插件",
@@ -20,7 +20,7 @@
       "title": "工厂构造编码器",
       "file": "ErasureCodePluginTsxLrc.cc",
       "pattern": "^  auto\\* code = new ErasureCodeTsxLrc\\(\\);$",
-      "description": "## 工厂构造编码器\n\n**调用路径 · 编码 · 创建实例**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCodePlugin.cc` → `ErasureCodePluginRegistry::factory()`  \n↳ `ErasureCodePluginTsxLrc.cc` → `ErasureCodePluginTsxLrc::factory()`\n\n`factory` 先建一个 `ErasureCodeTsxLrc`，再调它的 `init`。只有初始化成功才把实例交还 benchmark。当前这条调用线通过 `ErasureCodeInterfaceRef` 保存实例，后面的公共 `encode`、`decode` 仍由 Ceph 基类提供。 一次解码测试只创建一个对象。每次迭代都在这个对象上先选片再解码，因此两个接口能读写同一份成员。"
+      "description": "## 工厂构造编码器\n\n**调用路径 · 编码 · 创建实例**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCodePlugin.cc` → `ErasureCodePluginRegistry::factory()`  \n↳ `ErasureCodePluginTsxLrc.cc` → `ErasureCodePluginTsxLrc::factory()`\n\n`factory` 先建一个 `ErasureCodeTsxLrc`，再调它的 `init`。只有初始化成功才把实例交还 benchmark。当前这条调用线通过 `ErasureCodeInterfaceRef` 保存实例，后面的公共 `encode`、`decode` 仍由 Ceph 基类提供。选片检查时，`minimum_to_decode` 和随后的解码用同一个对象，可以复用选片记录。默认测速直接传全部幸存片，由 `decode_chunks` 自己确定分工。"
     },
     {
       "title": "编码器对象保存什么",
@@ -32,7 +32,7 @@
       "title": "从 profile 读出 k 和 m",
       "file": "ErasureCodeTsxLrc.cc",
       "pattern": "^int ErasureCodeTsxLrc::init\\(",
-      "description": "## 从 profile 读出 k 和 m\n\n**调用路径 · 编码 · 初始化配置**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCodePluginTsxLrc.cc` → `ErasureCodePluginTsxLrc::factory()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::init()`\n\n`k` 默认 8，实验取 4～16 的偶数。两个局部组各含 `k/2` 份数据。解码只提前一窗，一窗 16 个符号足以覆盖最大移位 `k−1`。`m=2` 只统计两份 G。`fasttt-redis` 将端口写入 `tails.port`，`fasttt` 用 0 表示尾部在片内。\n\n接着 `layout.init(k)` 记录 k、两份 G 的编号和尾部长度。下一步看 `Layout` 如何由 k 推出组内片号。"
+      "description": "## 从 profile 读出 k 和 m\n\n**调用路径 · 编码 · 初始化配置**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCodePluginTsxLrc.cc` → `ErasureCodePluginTsxLrc::factory()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::init()`\n\n`k` 默认 8，实验取 4～16 的偶数。两个局部组各含 `k/2` 份数据。解码只提前一窗，一窗 16 个符号足以覆盖最大移位 `k−1`。`m=2` 只统计两份 G。省略 `mode` 时，`init` 填入 `fasttt`，`tails.port=0` 表示尾部留在 G 片内。仅显式选 `fasttt-redis` 时才设置 Redis 端口。\n\n接着 `layout.init(k)` 记录 k、两份 G 的编号和尾部长度。下一步看 `Layout` 如何由 k 推出组内片号。"
     },
     {
       "title": "Layout 给片号和移位",

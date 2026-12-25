@@ -2,13 +2,21 @@
 # Exhaustive recovery checks use the benchmark's byte comparisons, not its timing path.
 set -euo pipefail
 if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
-  echo "Usage: bash check_correctivity.sh [k m [chunk-KiB=2048] [pattern=random]]"
-  echo "No arguments: all four paper configurations, including 8+3 ablations."
+  echo "Usage: bash check_correctivity.sh [--redis] [k m [chunk-KiB=2048] [pattern=random]]"
+  echo "Default: inline 6+3 and 8+3. --redis includes all four paper configurations and 8+3 ablations."
   exit 0
 fi
+redis=false
+cases=("6 3" "8 3")
+if [[ "${1:-}" == --redis ]]; then
+  redis=true; shift
+  cases=("6 2" "6 3" "8 3" "10 4")
+fi
 [[ $# == 0 || $# == 2 || $# == 3 || $# == 4 ]] || { echo "Expected k m [chunk-KiB] [pattern]" >&2; exit 2; }
-cases=("6 2" "6 3" "8 3" "10 4")
 if (( $# )); then
+  if ! $redis && [[ $2 != 3 ]]; then
+    echo "Historical 6+2 and 10+4 require --redis" >&2; exit 2
+  fi
   case "$1 $2" in
     '6 2'|'6 3'|'8 3'|'10 4') cases=("$1 $2");;
     *) echo "Supported k,m: 6,2 / 6,3 / 8,3 / 10,4" >&2; exit 2;;
@@ -24,7 +32,9 @@ build=${BUILD_DIR:-$ceph/build}
 plugins=${PLUGIN_DIR:-${INSTALL_PREFIX:-/usr/local}/lib/ceph/erasure-code}
 bench=$build/bin/ceph_erasure_code_benchmark_tsx
 test -x "$bench" || { echo "Run bash recmake.sh first" >&2; exit 1; }
-[[ $(redis-cli ping) == PONG ]] || { echo "Start the experiment's local Redis first" >&2; exit 1; }
+if $redis; then
+  [[ $(redis-cli ping) == PONG ]] || { echo "Start the experiment's local Redis first" >&2; exit 1; }
+fi
 cpu=${CPU:-$(awk '/Cpus_allowed_list/ {split($2,a,/[,-]/); print a[1]}' /proc/self/status)}
 export OMP_NUM_THREADS=1
 mkdir -p "${RESULT_DIR:-$ceph/local_workspace/ec-tests}"
@@ -40,9 +50,10 @@ for pair in "${cases[@]}"; do
     *) echo "Supported k,m: 6,2 / 6,3 / 8,3 / 10,4" >&2; exit 2;;
   esac
   algorithms=("$fasttt" isa jerasure)
-  if [[ "$pair" == '8 3' ]]; then algorithms+=(tsxnaive tsxmap tsxwin tsxmerge); fi
+  if $redis && [[ "$pair" == '8 3' ]]; then algorithms+=(tsxnaive tsxmap tsxwin tsxmerge); fi
   for plugin in "${algorithms[@]}"; do
     args=(-p "$plugin" -P "k=$k" -P "m=$m")
+    if $redis && [[ $plugin == tsx ]]; then args+=(-P mode=fasttt-redis); fi
     case "$plugin" in isa) args+=(-P technique=cauchy);; jerasure) args+=(-P technique=cauchy_good);; esac
     for ((e=1; e<=m; e++)); do
       cmd=(taskset -c "$cpu" "$bench" --erasure-code-dir "$plugins" "${args[@]}"
