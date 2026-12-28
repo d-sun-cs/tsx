@@ -63,11 +63,9 @@ public:
 
   int decode_one_data_chunk(uint8_t **data, uint8_t *coding, int blocksize, int erasure_idx);
 
-  int reencode_one_coding_chunk(uint8_t **data, uint8_t *coding, int blocksize, int slice_delta);
-
 private:
-  template<bool Inline>
-  int encode_windows(std::map<int, ceph::buffer::list> *encoded);
+  using Chunks = std::map<int, ceph::buffer::list>;
+  int write_parities(Chunks& work, bool plus, bool sum, bool minus);
 
   std::string directory;
   // int chunk_count;

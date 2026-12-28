@@ -8,7 +8,7 @@
 #include "include/buffer.h"
 
 using namespace std;
-using namespace fasttt_lrc;
+using namespace fasttt;
 
 ErasureCodeTsxLrc::ShardIds ErasureCodeTsxLrc::shard_ids(const auto& ids)
 {
@@ -113,12 +113,18 @@ int ErasureCodeTsxLrc::_minimum_to_decode(const set<int>& want,
 
 int ErasureCodeTsxLrc::decode_chunks(const set<int>& want, const Chunks& chunks, Chunks* decoded)
 {
-  // One missing shard, all survivors present. Selected subsets still need the map.
+  // With all survivors present no temporary output slots need pruning.
   if (want.size() == 1 && chunks.size() + 1 == get_chunk_count() &&
       !tails.enabled() && !chunks.contains(*want.begin())) {
     recovery.helpers.reset();
     chunk_bytes = chunks.begin()->second.length();
-    repair_one(*want.begin(), *decoded);
+    const int id = *want.begin();
+    if (layout.parities[id]) {
+      ShardIds target;
+      target.set(id);
+      return write_parities(*decoded, target);
+    }
+    repair_one_data(id, *decoded);
     return 0;
   }
 
@@ -127,36 +133,21 @@ int ErasureCodeTsxLrc::decode_chunks(const set<int>& want, const Chunks& chunks,
   const bool reuse = recovery.helpers.any() &&
                      recovery.want == targets && recovery.helpers == inputs;
   recovery.helpers.reset();
-  if (!reuse) {
-    const int r = map_erasures(targets, inputs);
-    if (r) {
-      decoded->clear();
-      return r;
-    }
-  }
-
-  // All four checks missing: the surviving data are exactly the encoder input.
-  if (recovery.target[GPlus] == layout.k && recovery.target[GMinus] == layout.k + 1 &&
-      recovery.target[L0] == layout.local_id(0) && recovery.target[L1] == layout.local_id(1)) {
-    return encode_chunks(want, decoded);
-  }
-
   const auto& first = *chunks.begin();
   const unsigned tail = !tails.enabled() && layout.is_global(first.first) ? layout.tail_bytes : 0;
   chunk_bytes = first.second.length() - tail;
 
-  bind_local_repairs(inputs, *decoded);
-  int r = bind_maperasure(*decoded);
-  if (!r) {
-    decode_windows();
-    if (tails.enabled()) {
-      r = store_rebuilt_tails(*decoded);
+  // Unread helpers also have empty slots in decoded. Only rebuild requested rows.
+  const auto erased = targets & ~inputs;
+  int r;
+  if ((erased & ~layout.parities).none()) {
+    r = write_parities(*decoded, erased);
+  } else {
+    r = reuse ? 0 : map_erasures(targets, inputs);
+    if (!r) {
+      r = repair_data(inputs, *decoded);
     }
   }
-  maperasure = {};
-  local = {};
-  sources = {};
-  tails.connection.reset();
   if (r) {
     decoded->clear();
     return r;
@@ -167,21 +158,31 @@ int ErasureCodeTsxLrc::decode_chunks(const set<int>& want, const Chunks& chunks,
   return 0;
 }
 
-void ErasureCodeTsxLrc::repair_one(int id, Chunks& work) const
+int ErasureCodeTsxLrc::repair_data(ShardIds inputs, Chunks& work)
+{
+  bind_local_repairs(inputs, work);
+  // Keep optional Redis tails alive until the last window has been read.
+  RedisReply replies[2]{{nullptr, freeReplyObject}, {nullptr, freeReplyObject}};
+  int r = bind_maperasure(work, replies);
+  if (!r) {
+    decode_windows();
+    if (tails.enabled()) {
+      r = store_rebuilt_tails(work);
+    }
+  }
+  maperasure = {};
+  local = {};
+  sources = {};
+  tails.connection.reset();
+  return r;
+}
+
+void ErasureCodeTsxLrc::repair_one_data(int id, Chunks& work) const
 {
   array<const char*, max_data_chunks> input;
   char* output = prepare_output(id, work);
   const int symbols = chunk_bytes / shift_bytes;
-  if (layout.is_global(id)) {
-    for (int data = 0; data < layout.k; ++data) {
-      input[data] = work.at(data).c_str();
-    }
-    fasttt::rebuild_global(input.data(), layout.k, symbols, id == layout.k, output, true);
-    return;
-  }
-
-  // Rebuild L from its group, or replace the missing D with L in the same XOR.
-  const int group = id < layout.k ? layout.group_of(id) : id - layout.local_id(0);
+  const int group = layout.group_of(id);
   const int first = layout.group_begin(group);
   for (int i = 0; i < layout.group_size(); ++i) {
     const int data = first + i;
@@ -213,7 +214,7 @@ void ErasureCodeTsxLrc::bind_local_repairs(ShardIds inputs, Chunks& work)
 
 // Independent repairs never occupy mapped slots. Missing parity starts
 // with zero, surviving parity starts at the target's shift.
-int ErasureCodeTsxLrc::bind_maperasure(Chunks& work)
+int ErasureCodeTsxLrc::bind_maperasure(Chunks& work, RedisReply* replies)
 {
   for (int row : {L0, L1, GPlus, GMinus}) {
     const int target = recovery.target[row];
@@ -234,10 +235,11 @@ int ErasureCodeTsxLrc::bind_maperasure(Chunks& work)
     input.main_size = layout.shard_size(parity, chunk_bytes);
     if (tails.enabled() && row < L0) {
       input.main_size = chunk_bytes;
-      const int r = tails.load(parity, input.main, &input.tail);
+      const int r = tails.load(parity, input.main, &replies[row]);
       if (r) {
         return r;
       }
+      input.tail = replies[row]->str;
     }
   }
 
@@ -282,49 +284,11 @@ void ErasureCodeTsxLrc::solve_local_vertical(int group) const
   fasttt::xor_columns(src, count, size / shift_bytes, output);
 }
 
-template<bool CheckEdges>
-inline void ErasureCodeTsxLrc::MappedParity::add(size_t t, ptrdiff_t shift, __m256i value) const
-{
-  const size_t pos = size_t(ptrdiff_t(t) + shift);
-  if (output && (!CheckEdges || pos < length)) {
-    xor_symbol(output + pos, value);
-  }
-}
-
-// One missing G and no local task: each input has exactly one destination.
-void ErasureCodeTsxLrc::rebuild_global_vertical(int row)
-{
-  fasttt::rebuild_global(sources.data(), layout.k, chunk_bytes / shift_bytes,
-                         row == GPlus, maperasure[row].output, true);
-}
-
-inline void ErasureCodeTsxLrc::MappedParity::initialize(size_t begin, size_t end) const
-{
-  if (!output || begin >= length) {
-    return;
-  }
-  end = min(end, length);
-  if (!input.main) {
-    memset(output + begin, 0, end - begin);
-    return;
-  }
-  size_t pos = begin;
-  const size_t main_end = min(end, input.main_size > pivot ? input.main_size - pivot : 0);
-  #pragma GCC unroll 4
-  for (; pos < main_end; pos += shift_bytes) {
-    store_symbol(output + pos, load_symbol(input.main + pivot + pos));
-  }
-  for (; pos < end; pos += shift_bytes) {
-    store_symbol(output + pos, load_symbol(input.tail->str + (pivot + pos - input.main_size)));
-  }
-}
-
 // Joint or intact group: stream one surviving shard through all its rows.
 inline void ErasureCodeTsxLrc::substitute_horizontal(int group, size_t begin, size_t end) const
 {
   const auto& plus = maperasure[GPlus];
   const auto& minus = maperasure[GMinus];
-  char* sum = maperasure[L0 + group].output;
   const int first = layout.group_begin(group);
   const int stop = layout.group_begin(group + 1);
   const bool interior = begin >= layout.tail_bytes && end + layout.tail_bytes <= chunk_bytes;
@@ -334,35 +298,7 @@ inline void ErasureCodeTsxLrc::substitute_horizontal(int group, size_t begin, si
       continue;
     }
     const auto to = destinations(data);
-    if (!interior) {
-      for (size_t t = begin; t < end; t += shift_bytes) {
-        const auto value = load_symbol(src + t);
-        plus.add<true>(t, to.plus, value);
-        minus.add<true>(t, to.minus, value);
-        if (sum) {
-          xor_symbol(sum + t, value);
-        }
-      }
-      continue;
-    }
-
-    // Choose the active rows once per shard. There is always at least one G.
-    char* primary = plus.output ? plus.output + begin + to.plus : minus.output + begin + to.minus;
-    char* secondary = plus.output && minus.output ? minus.output + begin + to.minus : nullptr;
-    const auto update = [&](auto*... rows) {
-      for (size_t i = 0; i < end - begin; i += shift_bytes) {
-        const auto value = load_symbol(src + begin + i);
-        xor_symbol(primary + i, value);
-        (xor_symbol(rows + i, value), ...);
-      }
-    };
-    if (secondary && sum) {
-      update(secondary, sum + begin);
-    } else if (secondary || sum) {
-      update(secondary ? secondary : sum + begin);
-    } else {
-      update();
-    }
+    substitute(plus, minus, to, src, begin, end, interior);
   }
 }
 
@@ -456,13 +392,24 @@ void ErasureCodeTsxLrc::decode_windows()
   }
 
   const bool joint = plus.solves_joint_data() || minus.solves_joint_data();
-  if (!joint && !local[0].output && !local[1].output && (!plus.output || !minus.output)) {
-    rebuild_global_vertical(plus.output ? GPlus : GMinus);
+  const size_t size = chunk_bytes;
+  const size_t tail = layout.tail_bytes;
+  // Without an independent repair or a second L, the only difference
+  // from FastTT is which survivors contribute to the unshifted equation.
+  const auto& l0 = maperasure[L0];
+  const auto& l1 = maperasure[L1];
+  if (!local[0].output && !local[1].output && !(l0.output && l1.output)) {
+    Survivor inputs[max_data_chunks];
+    size_t count = 0;
+    for (int id = 0; id < layout.k; ++id) {
+      if (sources[id]) {
+        inputs[count++] = {sources[id], destinations(id)};
+      }
+    }
+    decode_horizontal(plus, minus, l0.output ? l0 : l1, {inputs, count}, size, tail);
     return;
   }
 
-  const size_t size = chunk_bytes;
-  const size_t tail = layout.tail_bytes;
   // Substitute window i, then solve window i - 1. The last pass only solves.
   for (size_t begin = 0; begin < size + window_bytes; begin += window_bytes) {
     if (begin < size) {
@@ -491,47 +438,6 @@ void ErasureCodeTsxLrc::two_tone_elimination(size_t begin, size_t end) const
 {
   const auto& plus = maperasure[GPlus];
   const auto& minus = maperasure[GMinus];
-  const bool solve_plus = plus.solves_joint_data();
-  const bool solve_minus = minus.solves_joint_data();
-  const bool update_l0 = maperasure[L0].output;
-  const bool update_l1 = maperasure[L1].output;
-  const auto eliminate = [&]<bool CheckEdges>() __attribute__((always_inline)) {
-    for (size_t t = begin; t < end; t += shift_bytes) {
-      // G+ and G- give the two ends first. Keep both values in registers
-      // until they have also canceled their terms in the local equations.
-      const auto left = solve_plus ? load_symbol(plus.output + t) : _mm256_setzero_si256();
-      const auto right = solve_minus ? load_symbol(minus.output + t) : _mm256_setzero_si256();
-      if (solve_plus) {
-        minus.add<CheckEdges>(t, plus.feedback.minus, left);
-      }
-      if (solve_minus) {
-        plus.add<CheckEdges>(t, minus.feedback.plus, right);
-      }
-      const auto finish_local = [&](const MappedParity& equation) {
-        auto value = load_symbol(equation.output + t);
-        if (plus.feedback.local == equation.output) {
-          value = _mm256_xor_si256(value, left);
-        }
-        if (minus.feedback.local == equation.output) {
-          value = _mm256_xor_si256(value, right);
-        }
-        store_symbol(equation.output + t, value);
-        if (equation.solves_joint_data()) {
-          plus.add<CheckEdges>(t, equation.feedback.plus, value);
-          minus.add<CheckEdges>(t, equation.feedback.minus, value);
-        }
-      };
-      if (update_l0) {
-        finish_local(maperasure[L0]);
-      }
-      if (update_l1) {
-        finish_local(maperasure[L1]);
-      }
-    }
-  };
-  if (end + layout.tail_bytes <= chunk_bytes) {
-    eliminate.template operator()<false>();
-  } else {
-    eliminate.template operator()<true>();
-  }
+  fasttt::two_tone_elimination(plus, minus, maperasure[L0], &maperasure[L1],
+                               begin, end, end + layout.tail_bytes <= chunk_bytes);
 }

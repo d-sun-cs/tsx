@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 #include "ErasureCodeTsxLrc.h"
+#include "FastTTEncode.h"
 
 #include <algorithm>
 #include <array>
@@ -12,7 +13,7 @@
 using namespace std;
 using namespace ceph;
 
-using namespace fasttt_lrc;
+using namespace fasttt;
 
 namespace {
 string tail_key(int id, const char* shard)
@@ -22,46 +23,16 @@ string tail_key(int id, const char* shard)
   return key;
 }
 
-struct ParityWindow {
-  char* output;
-  size_t overlap_begin;
-  size_t overlap_end;
-
-  void add(size_t offset, __m256i symbol) const
-  {
-    if (offset >= overlap_begin && offset < overlap_end) {
-      xor_symbol(output + offset, symbol);
-    } else {
-      store_symbol(output + offset, symbol);
-    }
-  }
-};
-
-struct WrittenParity {
-  char* output;
-  size_t begin = 0;
-  size_t end = 0;
-
-  ParityWindow add_window(size_t start, size_t stop)
-  {
-    const ParityWindow window{
-      output + start,
-      clamp(begin, start, stop) - start,
-      clamp(end, start, stop) - start,
-    };
-    begin = begin == end ? start : min(begin, start);
-    end = max(end, stop);
-    return window;
-  }
-};
-
 } // anonymous namespace
 
 void ErasureCodeTsxLrc::Layout::init(int data_chunks)
 {
   k = data_chunks;
   tail_bytes = (k - 1) * shift_bytes;
-  globals = {k, k + 1};
+  parities.reset();
+  for (int id = k; id < k + 4; ++id) {
+    parities.set(id);
+  }
 }
 
 ErasureCodeTsxLrc::RedisReply
@@ -125,66 +96,28 @@ int ErasureCodeTsxLrc::RedisTails::store(const set<int>& ids, unsigned size, Chu
 
 char* ErasureCodeTsxLrc::prepare_output(int id, Chunks& work) const
 {
-  auto& output = work.at(id);
-  const auto length = layout.shard_size(id, chunk_bytes);
-  if (output.length() != length) {
-    output.clear();
-    output.push_back(buffer::create_aligned(length, shift_bytes));
-  }
-  return output.c_str();
+  return fasttt::prepare_output(work.at(id), layout.shard_size(id, chunk_bytes));
 }
 
-void ErasureCodeTsxLrc::write_parities(Chunks& work) const
+int ErasureCodeTsxLrc::write_parities(Chunks& work, ShardIds targets)
 {
-  const size_t size = chunk_bytes;
-  WrittenParity forward{prepare_output(layout.k, work)};
-  WrittenParity reverse{prepare_output(layout.k + 1, work)};
-  const array<char*, 2> locals{
-    work.at(layout.local_id(0)).c_str(), work.at(layout.local_id(1)).c_str()
+  const auto output = [&](int id) {
+    return targets[id] ? prepare_output(id, work) : nullptr;
   };
-  array<const char*, max_data_chunks> inputs;
-  for (int data = 0; data < layout.k; ++data) {
-    inputs[data] = work.at(data).c_str();
+  const ParityOutputs out{
+    output(layout.k), output(layout.k + 1),
+    {output(layout.local_id(0)), output(layout.local_id(1))}
+  };
+  encode_parities(work, layout.k, layout.group_size(), chunk_bytes, out);
+  if (!tails.enabled()) {
+    return 0;
   }
-  for (size_t begin = 0; begin < size; begin += window_bytes) {
-    const size_t length = min(window_bytes, size - begin);
-    const size_t pair_length = length + shift_bytes;
-    for (int data = 0; data < layout.k; data += 2) {
-      const size_t plus_offset = begin + layout.parity_shift(layout.k, data) * shift_bytes;
-      const size_t minus_offset = begin + layout.parity_shift(layout.k + 1, data + 1) * shift_bytes;
-      const auto plus = forward.add_window(plus_offset, plus_offset + pair_length);
-      const auto minus = reverse.add_window(minus_offset, minus_offset + pair_length);
-      const char* even = inputs[data] + begin;
-      const char* odd = inputs[data + 1] + begin;
-      const int group = layout.group_of(data);
-      char* local = locals[group] + begin;
-      const bool first_pair = data == layout.group_begin(group);
-      char* next_local = group != layout.group_of(data + 1) ? locals[group + 1] + begin : nullptr;
-      auto prev_even = _mm256_setzero_si256();
-      auto prev_odd = _mm256_setzero_si256();
-      for (size_t i = 0; i < length; i += shift_bytes) {
-        const auto current_even = load_symbol(even + i);
-        const auto current_odd = load_symbol(odd + i);
-        plus.add(i, _mm256_xor_si256(current_even, prev_odd));
-        minus.add(i, _mm256_xor_si256(current_odd, prev_even));
-        if (next_local) {
-          xor_symbol(local + i, current_even);
-          store_symbol(next_local + i, current_odd);
-        } else {
-          const auto pair_sum = _mm256_xor_si256(current_even, current_odd);
-          if (first_pair) {
-            store_symbol(local + i, pair_sum);
-          } else {
-            xor_symbol(local + i, pair_sum);
-          }
-        }
-        prev_even = current_even;
-        prev_odd = current_odd;
-      }
-      plus.add(length, prev_odd);
-      minus.add(length, prev_even);
-    }
-  }
+  set<int> rebuilt;
+  if (out.plus) rebuilt.insert(layout.k);
+  if (out.minus) rebuilt.insert(layout.k + 1);
+  const int r = tails.store(rebuilt, chunk_bytes, work);
+  tails.connection.reset();
+  return r;
 }
 
 int ErasureCodeTsxLrc::init(ErasureCodeProfile& profile, ostream* ss)
@@ -241,11 +174,5 @@ int ErasureCodeTsxLrc::encode_chunks(const set<int>&, Chunks* encoded)
 {
   recovery.helpers.reset();
   chunk_bytes = encoded->at(0).length();
-  write_parities(*encoded);
-  if (!tails.enabled()) {
-    return 0;
-  }
-  const int r = tails.store(layout.globals, chunk_bytes, *encoded);
-  tails.connection.reset();
-  return r;
+  return write_parities(*encoded, layout.parities);
 }

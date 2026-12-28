@@ -7,98 +7,98 @@
     {
       "title": "进入写四份校验的内核",
       "file": "ErasureCodeTsxLrc.cc",
-      "pattern": "^  write_parities\\(\\*encoded\\);$",
-      "description": "## 进入写四份校验的内核\n\n**调用路径 · 编码 · 进入写校验内核**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()`\n\n基类已准备好 `encoded`。`0..7` 持有数据，`8..11` 持有待写校验槽，片长是 32 B 的整数倍。本实现的 `encode_chunks` 会先算全四份校验，输出筛选留给基类。调用 `write_parities(*encoded)` 时，`layout.k=8`，`chunk_bytes=2097152` 是数据片的字节数，`work` 引用同一张 `encoded` 表。下一步看四份输出如何分工。"
+      "pattern": "^  return write_parities\\(\\*encoded, layout\\.parities\\);$",
+      "description": "## 进入写四份校验的内核\n\n**调用路径 · 编码 · 进入写校验内核**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()`\n\n基类已准备好 `encoded`。`0..7` 持有数据，`8..11` 持有待写校验槽，片长是 32 B 的整数倍。本实现的 `encode_chunks` 会先算全四份校验，输出筛选留给基类。调用 `write_parities(*encoded, layout.parities)` 时，`layout.k=8`，`chunk_bytes=2097152` 是数据片的字节数，`work` 引用同一张 `encoded` 表。下一步看四份输出如何分工。"
     },
     {
       "title": "编码为什么可以按相邻片配对",
       "file": "ErasureCodeTsxLrc.cc",
-      "pattern": "^void ErasureCodeTsxLrc::write_parities\\(Chunks& work\\) const$",
-      "description": "## 编码为什么可以按相邻片配对\n\n**调用路径 · 编码 · 进入编码内核**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`\n\n编码输入是完整的 D0～D7，相邻片对的编号、正反移位和所在组均已确定，因此可以复用前一轮符号计算相邻贡献（NMA）。`write_parities` 每次都同时写两份 G 和两份 L。\n\n解码时可用的输入随缺片位置变化。它按每个幸存片自己的编号直接代入，仅缺两份 G 时也走这条路。若四份校验全缺，全部输出都要重写，就能直接复用编码器。参见 [双 G 重建走哪条路径][FastTT-LRC 06 其他擦除如何走同一流程#12]。"
+      "pattern": "^int ErasureCodeTsxLrc::write_parities\\(Chunks\\& work, ShardIds targets\\)$",
+      "description": "## 编码为什么可以按相邻片配对\n\n**调用路径 · 编码 · 进入编码内核**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`\n\n只有在数据已知时，相邻片的编号、移位和组别才可以直接用于编码。这里先确定写哪些地址，再用相邻合并（NMA）计算。\n\n`targets` 按物理片号标记输出。`FastTTEncode.h` 的 `ParityOutputs` 用 `plus`、`minus`、`sums[0]`、`sums[1]` 分别指向 G+、G−、L0、L1，空指针表示跳过。完整编码四个地址都有值。解码若只补 G+ 和 L0，就只绑定这两份，见 [双 G 重建走哪条路径][FastTT-LRC 06 其他擦除如何走同一流程#12]。\n\n普通版也调用 `encode_parities`。它只有一组，宽度 `width=k`，同列输出只有 P0。这里每组宽度 `width=k/2=4`。"
     },
     {
       "title": "为什么 G 要多留尾部",
       "file": "ErasureCodeTsxLrc.cc",
       "pattern": "^char\\* ErasureCodeTsxLrc::prepare_output\\(int id, Chunks& work\\) const$",
-      "description": "## 为什么 G 要多留尾部\n\n**调用路径 · 编码 · 准备全局校验缓冲**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()` → `prepare_output()`\n\n成员 `chunk_bytes` 是本次数据片字节数。G+ 中 D7 向后移七个 32 B 符号，所以它的最后七个符号会写到数据片长之后。完整 G 因此需要 `chunk_bytes+224 B`，G− 同理。\n\n例如 `prepare_output(8, work)` 处理 G+。若 `work[8]` 的长度合适就复用，否则换成一段 32 B 对齐、长 `2097152+224` 字节的连续缓冲并返回首地址。两种尾部模式都先计算完整校验。"
+      "description": "## 为什么 G 要多留尾部\n\n**调用路径 · 编码 · 准备全局校验缓冲**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()` → `prepare_output()`\n\n成员 `chunk_bytes` 是本次数据片字节数。G+ 中 D7 向后移七个 32 B 符号，所以它的最后七个符号会写到数据片长之后。完整 G 因此需要 `chunk_bytes+224 B`，G− 同理。\n\n例如 `prepare_output(8, work)` 处理 G+。普通 FastTT 和 LRC 在这里都调用 `FastTTDecode.h` 的 `fasttt::prepare_output`。若 `work[8]` 的长度合适就复用，否则换成一段 32 B 对齐、长 `2097152+224` 字节的连续缓冲并返回首地址。两种尾部模式都先计算完整校验。"
     },
     {
       "title": "WrittenParity 跟踪已写范围",
-      "file": "ErasureCodeTsxLrc.cc",
+      "file": "FastTTEncode.h",
       "pattern": "^struct WrittenParity \\{$",
-      "description": "## WrittenParity 跟踪已写范围\n\n**首次用到 · 编码 · 记录全局校验已写范围**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`  \n**定义位置** `ErasureCodeTsxLrc.cc` → 匿名命名空间 → `WrittenParity`\n\n每份 G 有一个 `WrittenParity`。它的 `output` 指向整个校验片的开头，`[begin,end)` 记下已有贡献的字节范围，初始是 `[0,0)`。窗口之间或相邻片对之间可能写到同一个位置，稍后可以凭这个范围判断是否要读旧值。\n\n比如第一窗处理完 D0/D1，G+ 那个对象的 `output` 仍指向整片开头，`begin=0`、`end=544`。接下来回到外层循环，看这个范围怎样更新。"
+      "description": "## WrittenParity 跟踪已写范围\n\n**首次用到 · 编码 · 记录全局校验已写范围**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`  \n↳ `FastTTEncode.h` → `fasttt::encode_parities()` → `encode_windows()`  \n**定义位置** `FastTTEncode.h` → `fasttt` → `WrittenParity`\n\n两份 G 和同列校验都要写，`encode_parities` 选择 `encode_windows<true, true>`。前两个参数按 G+、G− 排列，第三个参数 `WriteSums` 默认为真，允许写同列输出。编译器提前删去无需执行的方向。\n\n每份 G 有一个 `WrittenParity`。它的 `output` 指向整个校验片的开头，`[begin,end)` 记下已有贡献的字节范围，初始是 `[0,0)`。窗口之间或相邻片对之间可能写到同一个位置，稍后可以凭这个范围判断是否要读旧值。\n\n比如第一窗处理完 D0/D1，G+ 那个对象的 `output` 仍指向整片开头，`begin=0`、`end=544`。接下来回到外层循环，看这个范围怎样更新。"
     },
     {
       "title": "CFWP 在编码处划窗",
-      "file": "ErasureCodeTsxLrc.cc",
-      "pattern": "^    const size_t length = min\\(window_bytes, size \\- begin\\);$",
-      "description": "## CFWP 在编码处划窗\n\n**调用路径 · 编码 · 开始分窗**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`\n\n回到 `write_parities`。D、G 和 L 的地址已准备好。`begin` 每次推进 `window_bytes`，每个数据片在一窗最多处理 16 个 32 B 符号，也就是 512 B。这是论文里的 CFWP。当前输入窗的各片对在一块相对集中的地址范围里更新校验，然后再推进输入。"
+      "file": "FastTTEncode.h",
+      "pattern": "^    const size_t length = std::min\\(window_bytes, size \\- begin\\);$",
+      "description": "## CFWP 在编码处划窗\n\n**调用路径 · 编码 · 开始分窗**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`  \n↳ `FastTTEncode.h` → `fasttt::encode_parities()` → `encode_windows()`\n\n回到 `encode_windows`。D、G 和 L 的地址已准备好。`begin` 每次推进 `window_bytes`，每个数据片在一窗最多处理 16 个 32 B 符号，也就是 512 B。这是论文里的 CFWP。当前输入窗的各片对在一块相对集中的地址范围里更新校验，然后再推进输入。"
     },
     {
       "title": "pair_length 为什么多 32 B",
-      "file": "ErasureCodeTsxLrc.cc",
+      "file": "FastTTEncode.h",
       "pattern": "^    const size_t pair_length = length \\+ shift_bytes;$",
-      "description": "## pair_length 为什么多 32 B\n\n**调用路径 · 片对的输出为什么比输入窗长 32 B**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`\n\n`length` 是一个输入片本窗的字节数，整窗等于 512 B。相邻两个数据片在同一份 G 中的移位差一个符号，因此它们各贡献 512 B，合在一起的跨度是 `512+32=544` B。\n\n例如第一窗的 D2 在 G+ 贡献 `[64,576)`，D3 贡献 `[96,608)`。合起来就要写 `[64,608)`。G− 中奇数片的移位更小，所以代码用 `data+1` 算 `minus_offset`。"
+      "description": "## pair_length 为什么多 32 B\n\n**调用路径 · 片对的输出为什么比输入窗长 32 B**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`  \n↳ `FastTTEncode.h` → `fasttt::encode_parities()` → `encode_windows()`\n\n`length` 是一个输入片本窗的字节数，整窗等于 512 B。相邻两个数据片在同一份 G 中的移位差一个符号，因此它们各贡献 512 B，合在一起的跨度是 `512+32=544` B。\n\n例如第一窗的 D2 在 G+ 贡献 `[64,576)`，D3 贡献 `[96,608)`。合起来就要写 `[64,608)`。G− 中奇数片的移位更小，所以D3 的移位量为 `k−1−(data+1)=k−2−data`，因此用它算 `minus_offset`。"
     },
     {
       "title": "给这对数据求校验重叠区",
-      "file": "ErasureCodeTsxLrc.cc",
-      "pattern": "^      const auto plus = forward\\.add_window\\(plus_offset, plus_offset \\+ pair_length\\);$",
-      "description": "## 给这对数据求校验重叠区\n\n**调用路径 · 编码 · 计算片对重叠区**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`\n\n`plus_offset`、`minus_offset` 都是从整份校验的开头数，用输入窗起点加上片对在那份 G 的最小移位。对第一窗 D2/D3，`forward.add_window(64,608)` 为上一步推导的 G+ 范围准备输出。紧接着也为 G− 调一次 `add_window`。先进入 G+ 的这次调用。"
+      "file": "FastTTEncode.h",
+      "pattern": "^        \\? forward\\.add_window\\(plus_offset, plus_offset \\+ pair_length\\) : ParityWindow\\{\\};$",
+      "description": "## 给这对数据求校验重叠区\n\n**调用路径 · 编码 · 计算片对重叠区**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`  \n↳ `FastTTEncode.h` → `fasttt::encode_parities()` → `encode_windows()`\n\n`plus_offset`、`minus_offset` 都是从整份校验的开头数，用输入窗起点加上片对在那份 G 的最小移位。对第一窗 D2/D3，`forward.add_window(64,608)` 为上一步推导的 G+ 范围准备输出。紧接着也为 G− 调一次 `add_window`。先进入 G+ 的这次调用。"
     },
     {
       "title": "add_window 怎样计算重叠",
-      "file": "ErasureCodeTsxLrc.cc",
+      "file": "FastTTEncode.h",
       "pattern": "^    const ParityWindow window\\{$",
-      "description": "## add_window 怎样计算重叠\n\n**调用路径 · add_window 怎样计算重叠**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()` → `WrittenParity::add_window()`  \n**定义位置** `ErasureCodeTsxLrc.cc` → `WrittenParity::add_window()` → `ParityWindow` 的初始化\n\n以第一窗 D2/D3 写 G+ 为例。当前的 `start=64`、`stop=608`，此前 D0/D1 已经写过 `[0,544)`。两行 `clamp` 把旧端点 0、544 限在 `[64,608]` 中，得到 64、544，也就划出了已有贡献的交集 `[64,544)`。\n\n| 返回成员 | 这次的取值 |\n| --- | --- |\n| `output` | G+ 的首地址加 64 B |\n| `overlap_begin` | `0` |\n| `overlap_end` | `480` |\n\n两个偏移都减过 `start=64`，因此重叠现在用窗口坐标 `[0,480)` 表示。首次写时两端点相等，整个窗口都可以直接写入。"
+      "description": "## add_window 怎样计算重叠\n\n**调用路径 · add_window 怎样计算重叠**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`  \n↳ `FastTTEncode.h` → `fasttt::encode_parities()` → `encode_windows()` → `WrittenParity::add_window()`  \n**定义位置** `FastTTEncode.h` → `WrittenParity::add_window()` → `ParityWindow` 的初始化\n\n以第一窗 D2/D3 写 G+ 为例。当前的 `start=64`、`stop=608`，此前 D0/D1 已经写过 `[0,544)`。两行 `clamp` 把旧端点 0、544 限在 `[64,608]` 中，得到 64、544，也就划出了已有贡献的交集 `[64,544)`。\n\n| 返回成员 | 这次的取值 |\n| --- | --- |\n| `output` | G+ 的首地址加 64 B |\n| `overlap_begin` | `0` |\n| `overlap_end` | `480` |\n\n两个偏移都减过 `start=64`，因此重叠现在用窗口坐标 `[0,480)` 表示。首次写时两端点相等，整个窗口都可以直接写入。"
     },
     {
       "title": "add_window 怎样更新已写边界",
-      "file": "ErasureCodeTsxLrc.cc",
-      "pattern": "^    begin = begin == end \\? start : min\\(begin, start\\);$",
-      "description": "## add_window 怎样更新已写边界\n\n**调用路径 · add_window 怎样登记新的已写范围**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()` → `WrittenParity::add_window()`\n\n代码先用旧边界算出重叠，再登记这对数据即将写的整体范围。第一次从空范围开始，`begin` 直接取 `start`。以后用两个范围的最左端和最右端。本循环的范围连续地相交或接壤，每次调用后片对会完成所有写入，因此下一对可以继续只用这两个端点。\n\n同一次迭代对 G− 也做这件事。第一窗的 D0/D1 首先写 `[192,736)`，D2/D3 要写 `[128,672)`，所以把范围向前扩成 `[128,736)`。返回给 D2/D3 的重叠是相对它起点的 `[64,544)`。"
+      "file": "FastTTEncode.h",
+      "pattern": "^    begin = begin == end \\? start : std::min\\(begin, start\\);$",
+      "description": "## add_window 怎样更新已写边界\n\n**调用路径 · add_window 怎样登记新的已写范围**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`  \n↳ `FastTTEncode.h` → `fasttt::encode_parities()` → `encode_windows()` → `WrittenParity::add_window()`\n\n代码先用旧边界算出重叠，再登记这对数据即将写的整体范围。第一次从空范围开始，`begin` 直接取 `start`。以后用两个范围的最左端和最右端。本循环的范围连续地相交或接壤，每次调用后片对会完成所有写入，因此下一对可以继续只用这两个端点。\n\n同一次迭代对 G− 也做这件事。第一窗的 D0/D1 首先写 `[192,736)`，D2/D3 要写 `[128,672)`，所以把范围向前扩成 `[128,736)`。返回给 D2/D3 的重叠是相对它起点的 `[64,544)`。"
     },
     {
       "title": "ParityWindow 决定首写或累加",
-      "file": "ErasureCodeTsxLrc.cc",
+      "file": "FastTTEncode.h",
       "pattern": "^  void add\\(size_t offset, __m256i symbol\\) const$",
-      "description": "## ParityWindow 决定首写或累加\n\n**首次用到 · 编码 · 计算片对重叠区**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()` → `WrittenParity::add_window()`  \n**定义位置** `ErasureCodeTsxLrc.cc` → 匿名命名空间 → `ParityWindow`\n\n`output` 是当前窗口的首地址。调用 `add(offset, symbol)` 表示向从这里数的 `offset` 字节加入一个符号。重叠区用 `xor_symbol` 读旧值、异或再写回，其他位置用 `store_symbol` 首次写入，省去预清零和读旧值。\n\n刚才的 G+ 窗口从整片的字节 64 开始，重叠坐标是 `[0,480)`。`add(0, value)` 在 G+ 的字节 64 处 XOR，`add(480, value)` 在字节 544 处直接写。回到片对循环看传入的 `value` 怎样算出来。"
+      "description": "## ParityWindow 决定首写或累加\n\n**首次用到 · 编码 · 计算片对重叠区**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`  \n↳ `FastTTEncode.h` → `fasttt::encode_parities()` → `encode_windows()` → `WrittenParity::add_window()`  \n**定义位置** `FastTTEncode.h` → `fasttt` → `ParityWindow`\n\n`output` 是当前窗口的首地址。调用 `add(offset, symbol)` 表示向从这里数的 `offset` 字节加入一个符号。重叠区用 `xor_symbol` 读旧值、异或再写回，其他位置用 `store_symbol` 首次写入，省去预清零和读旧值。\n\n刚才的 G+ 窗口从整片的字节 64 开始，重叠坐标是 `[0,480)`。`add(0, value)` 在 G+ 的字节 64 处 XOR，`add(480, value)` 在字节 544 处直接写。回到片对循环看传入的 `value` 怎样算出来。"
     },
     {
       "title": "prev_even 和 prev_odd 为什么从零开始",
-      "file": "ErasureCodeTsxLrc.cc",
+      "file": "FastTTEncode.h",
       "pattern": "^      auto prev_even = _mm256_setzero_si256\\(\\);$",
-      "description": "## prev_even 和 prev_odd 为什么从零开始\n\n**调用路径 · 每个输入窗的两个寄存器从零开始**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`\n\n`prev_even`、`prev_odd` 保存这对数据片上一次迭代读取的符号。进入新窗时，上一个窗已经用 `add(length, …)` 写出了会移出窗口的贡献，因此在这里从零开始。\n\n例如第一窗结束的 `plus.add(512, prev_odd)` 把 D1[15] 的贡献写进 G+[16]。下一窗开始时只需把 D0[16] 累加到同一地址。该地址已有贡献，由刚才的 `add_window` 和 `ParityWindow::add` 保证这次采用 XOR。"
+      "description": "## prev_even 和 prev_odd 为什么从零开始\n\n**调用路径 · 每个输入窗的两个寄存器从零开始**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`  \n↳ `FastTTEncode.h` → `fasttt::encode_parities()` → `encode_windows()`\n\n`prev_even`、`prev_odd` 保存这对数据片上一次迭代读取的符号。进入新窗时，上一个窗已经用 `add(length, …)` 写出了会移出窗口的贡献，因此在这里从零开始。\n\n例如第一窗结束的 `plus.add(512, prev_odd)` 把 D1[15] 的贡献写进 G+[16]。下一窗开始时只需把 D0[16] 累加到同一地址。该地址已有贡献，由刚才的 `add_window` 和 `ParityWindow::add` 保证这次采用 XOR。"
     },
     {
       "title": "NMA 合并相邻片的贡献",
-      "file": "ErasureCodeTsxLrc.cc",
-      "pattern": "^        plus\\.add\\(i, _mm256_xor_si256\\(current_even, prev_odd\\)\\);$",
-      "description": "## NMA 合并相邻片的贡献\n\n**调用路径 · 编码 · 更新两份 G**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`\n\n当前只各读一次偶数片和奇数片的符号。考虑这一对在各自 G 中的写入起点，G+ 的当前位置接收 `current_even XOR prev_odd`，G− 的当前位置接收 `current_odd XOR prev_even`。上一位置还在寄存器里，这一轮用完后把当前值留给下一轮。这是论文的 NMA（Neighbor-Merging Access）。片对循环结束时，以 `add(length, …)` 写出多移一个符号的贡献。"
+      "file": "FastTTEncode.h",
+      "pattern": "^          plus\\.add\\(i, _mm256_xor_si256\\(current_even, prev_odd\\)\\);$",
+      "description": "## NMA 合并相邻片的贡献\n\n**调用路径 · 编码 · 更新两份 G**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`  \n↳ `FastTTEncode.h` → `fasttt::encode_parities()` → `encode_windows()`\n\n当前只各读一次偶数片和奇数片的符号。考虑这一对在各自 G 中的写入起点，G+ 的当前位置接收 `current_even XOR prev_odd`，G− 的当前位置接收 `current_odd XOR prev_even`。上一位置还在寄存器里，这一轮用完后把当前值留给下一轮。这是论文的 NMA（Neighbor-Merging Access）。片对循环结束时，以 `add(length, …)` 写出多移一个符号的贡献。"
     },
     {
       "title": "同次读取同时写入 L",
-      "file": "ErasureCodeTsxLrc.cc",
-      "pattern": "^        if \\(next_local\\) \\{$",
-      "description": "## 同次读取同时写入 L\n\n**调用路径 · 编码 · 更新两份 L**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`\n\n这轮迭代更新 G+、G− 后，刚读出的两个符号还在寄存器里，可以接着更新 L。默认 `k=8` 时，D0/D1 的同位置 XOR 首写 L0，D2/D3 的 XOR 累加到 L0，后两个片对同样更新 L1。\n\n`next_local` 指向奇数片跨入的下一个局部组。例如 `k=6` 时 D2 属于 L0、D3 属于 L1，D2 累加到已有 D0/D1 贡献的 L0，D3 首写 L1。随后 D4/D5 再累加到 L1。四份校验写完后返回 `encode_chunks`。"
+      "file": "FastTTEncode.h",
+      "pattern": "^        if \\(split\\) \\{$",
+      "description": "## 同次读取同时写入 L\n\n**调用路径 · 编码 · 更新两份 L**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`  \n↳ `FastTTEncode.h` → `fasttt::encode_parities()` → `encode_windows()`\n\n刚更新 G 的两个输入符号还在寄存器里。默认 k=8 时，D0/D1 的同列 XOR 首写 L0，D2/D3 的 XOR 累加到 L0。后两对更新 L1。只补 L0 和某份 G 时，第二组的 `sum` 为空，D4～D7 只更新 G。\n\n`split` 表示这一对恰好跨组。例如 k=6 时，D2 累加到已有 D0/D1 的 L0，D3 首写 `next_sum` 指向的 L1，然后 D4/D5 再累加到 L1。两个指针分别判断，单独请求其中一组不会覆盖另一组。循环结束后经 `encode_parities` 返回 `write_parities`。"
     },
     {
       "title": "算完校验再处理尾部",
       "file": "ErasureCodeTsxLrc.cc",
-      "pattern": "^  const int r = tails\\.store\\(layout\\.globals, chunk_bytes, \\*encoded\\);$",
-      "description": "## 算完校验再处理尾部\n\n**调用路径 · 编码 · 处理 Redis 尾部**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()`\n\n两份完整 G 已在输出 map。`tails` 已经持有端口和布局，`layout.globals={8,9}` 给出要存尾部的片号。若启用了 Redis，这里调用 `store`，成功后交还等长分片。片内模式直接返回完整 G。"
+      "pattern": "^  const int r = tails\\.store\\(rebuilt, chunk_bytes, work\\);$",
+      "description": "## 算完校验再处理尾部\n\n**调用路径 · 编码 · 处理 Redis 尾部**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`\n\n默认片内模式在上方直接返回。可选 Redis 模式根据实际输出组成 `rebuilt`。完整编码时它是 `{8,9}`，只补 G− 时是 `{9}`，只补 L 时为空。这样只有本轮写出的 G 才会保存尾部和裁剪长度。"
     },
     {
       "title": "复用 Redis 配置，每轮单独建连",
       "file": "ErasureCodeTsxLrc.h",
       "pattern": "^  struct RedisTails \\{$",
-      "description": "## 复用 Redis 配置，每轮单独建连\n\n**首次用到 · 编码 · 处理 Redis 尾部**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()`  \n**定义位置** `ErasureCodeTsxLrc.h` → `ErasureCodeTsxLrc` → `RedisTails`、`RedisReply`\n\n`tails` 引用同一份成员 `layout`。`port=0` 时跳过 Redis。启用时，第一次 `load` 或 `store` 才建立连接，一次解码可以在同一连接上读尾部并写回新校验。操作结束调用 `connection.reset()`，下一轮重新建连，计时仍包含建连成本。\n\n`RedisReply` 负责释放回复。用于解码的尾部只保留到本轮求解结束。"
+      "description": "## 复用 Redis 配置，每轮单独建连\n\n**首次用到 · 编码 · 处理 Redis 尾部**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()`  \n**定义位置** `ErasureCodeTsxLrc.h` → `ErasureCodeTsxLrc` → `RedisTails`、`RedisReply`\n\n`tails` 引用同一份成员 `layout`。`port=0` 时跳过 Redis。启用时，第一次 `load` 或 `store` 才建立连接，一次解码可以在同一连接上读尾部并写回新校验。操作结束调用 `connection.reset()`，下一轮重新建连，计时仍包含建连成本。\n\n`RedisReply` 负责释放回复。用于解码的尾部只保留到本轮求解结束。"
     },
     {
       "title": "尾部写成功后缩短返回范围",
       "file": "ErasureCodeTsxLrc.cc",
       "pattern": "^    work\\.at\\(id\\)\\.splice\\(size, tail_size\\);$",
-      "description": "## 尾部写成功后缩短返回范围\n\n**调用路径 · 编码 · 写入 Redis 尾部**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `RedisTails::store()`\n\n调用时 `work[id]` 已含完整 G。代码用片号和 G 的首个 32 B 原始符号构造 Redis 键，取 `[size,size+tail_size)` 的字节随 `MSET` 保存。成功后 `splice` 从同一个槽的逻辑内容删去这段尾部，原缓冲的前 `size` 字节继续留在输出中。默认每片 2 MiB 时，G 从计算用的 2 MiB + 224 B 裁为 2 MiB。\n\n失败时 `store` 返回错误。当前官方 Ceph v18.2.7 基类的 `encode()` 没有读取 `encode_chunks()` 的返回值，回到基类仍会执行筛片。"
+      "description": "## 尾部写成功后缩短返回范围\n\n**调用路径 · 编码 · 写入 Redis 尾部**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()` → `write_parities()` → `RedisTails::store()`\n\n调用时 `work[id]` 已含完整 G。代码用片号和 G 的首个 32 B 原始符号构造 Redis 键，取 `[size,size+tail_size)` 的字节随 `MSET` 保存。成功后 `splice` 从同一个槽的逻辑内容删去这段尾部，原缓冲的前 `size` 字节继续留在输出中。默认每片 2 MiB 时，G 从计算用的 2 MiB + 224 B 裁为 2 MiB。\n\n失败时 `store` 返回错误。当前官方 Ceph v18.2.7 基类的 `encode()` 没有读取 `encode_chunks()` 的返回值，回到基类仍会执行筛片。"
     },
     {
       "title": "编码完成后回到基类筛片",

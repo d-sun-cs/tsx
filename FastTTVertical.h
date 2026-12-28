@@ -40,7 +40,7 @@ inline void xor_columns(const auto* const* data, int k, int count, auto* output)
 }
 
 // Single G repair only. Advances this call's input pointers, never the shard bytes.
-inline void rebuild_global(auto** data, int k, int n, bool plus, auto* output, bool with_tail)
+inline void rebuild_global(auto** data, int k, int n, bool plus, auto* output)
 {
   const auto edge = [&](int t) {
     auto sum = _mm256_setzero_si256();
@@ -53,11 +53,8 @@ inline void rebuild_global(auto** data, int k, int n, bool plus, auto* output, b
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(output + t * symbol_bytes), sum);
   };
 
-  // Only legacy TSX with Redis omits the tail. LRC always generates it.
-  if (with_tail) {
-    for (int t = n; t < n + k - 1; ++t)
-      edge(t);
-  }
+  for (int t = n; t < n + k - 1; ++t)
+    edge(t);
   for (int t = 0; t < std::min(k - 1, n); ++t)
     edge(t);
   if (n < k)

@@ -13,121 +13,121 @@
       "title": "单片请求何时可以提前返回",
       "file": "ErasureCodeTsxLrcDecode.cc",
       "pattern": "^  if \\(want\\.size\\(\\) == 1 && chunks\\.size\\(\\) \\+ 1 == get_chunk_count\\(\\) &&$",
-      "description": "## 单片请求何时可以提前返回\n\n**调用路径 · 单片恢复 · 分流**  \n`ceph_erasure_code_benchmark.cc` → `decode()` → `run_preallocated()` → `run_once()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()`\n\n默认计时只缺 D2 时，`want={2}`，`chunks` 有除 2 之外的 11 片，尾部在 G 内。缺口和目标唯一对应，不需要构造四行映射，也没有未读的健康片要从输出中清理。清掉上一次选片记录后，直接进入 `repair_one`。首个幸存片一定是数据片，D0 缺时还有 D1，因此可以直接读取主片长度。\n\n若只收到 D0、D1、D3、L0，虽然也只想修 D2，另外七片只是没有读进来。此时继续走原有选片和清理流程。Redis 模式还要处理外部尾部，也沿用原路径。"
+      "description": "## 单片请求何时可以提前返回\n\n**调用路径 · 单片恢复 · 分流**  \n`ceph_erasure_code_benchmark.cc` → `decode()` → `run_preallocated()` → `run_once()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()`\n\n片内模式、`want` 只有一个目标且收到了另外 11 片，可以直接返回结果。清掉旧的选片记录，取首个数据片的长度，再按片号分流。\n\n- 缺 D2 时调用 `repair_one_data(2, *decoded)`，下一步看 L0 怎样填补这一列。\n- 缺 G 或 L 时只把缺片的那一位置为 1，传给编码也在用的 `write_parities`。\n\n若做过选片，实收片数常常更少。此时先计算 `targets & ~inputs`，返回前还要清理未使用的槽。"
     },
     {
       "title": "从本组凑齐一次 XOR",
       "file": "ErasureCodeTsxLrcDecode.cc",
-      "pattern": "^  const int group = id < layout\\.k \\? layout\\.group_of\\(id\\) : id - layout\\.local_id\\(0\\);$",
-      "description": "## 从本组凑齐一次 XOR\n\n**调用路径 · 单片恢复 · D 或 L**  \n`ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `repair_one()`  \n↳ `FastTTVertical.h` → `xor_columns()`\n\n传入 11 片，真正参加每列计算的只有本组 4 片。`input` 只放指针，`output` 是最终地址。举两个组 0 的例子。\n\n| 缺片 | 输入顺序 | 结果 |\n| --- | --- | --- |\n| D2 | D0、D1、L0、D3 | 同列 XOR 消去另外三个 D，写 D2 |\n| L0 | D0、D1、D2、D3 | 同列 XOR 直接写 L0 |\n\n组 1 同理，缺 D6 就用 L1 占 D6 的位置。每列只写一次，完成就返回。下一步切换到同一个函数里的另一条分支。"
+      "pattern": "^  const int group = layout\\.group_of\\(id\\);$",
+      "description": "## 从本组凑齐一次 XOR\n\n**调用路径 · 单数据片恢复**  \n`ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `repair_one_data()`\n\nD2 属于组 0。`first=0`，`input` 依次是 D0、D1、L0、D3 的首地址。L0 正好是 D0～D3 的同列异或，四片一起交给 `xor_columns` 就能消去 D0、D1、D3，只留下 D2。结果直接写入 `work[2]`。\n\n缺 D6 同理，把 D6 的位置换成 L1。下面切换到只丢一份全局校验的请求，看为什么不用解任何数据。"
     },
     {
       "title": "直接重建一份长 G",
-      "file": "ErasureCodeTsxLrcDecode.cc",
-      "pattern": "^    fasttt::rebuild_global\\(input\\.data\\(\\), layout\\.k, symbols, id == layout\\.k, output, true\\);$",
-      "description": "## 直接重建一份长 G\n\n**调用路径 · 单片恢复 · G+ 或 G−**  \n`ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `repair_one()`  \n↳ `FastTTVertical.h` → `rebuild_global()`\n\n只缺 G+ 时，`id=8`，八个输入指针按 D0～D7 排列。只缺 G− 时，`id=9`，读指针的顺序一样，移位方向反过来。两个 L 都不参与，不必设置 `maperasure`。\n\n`symbols=65536` 只计 2 MiB 的数据符号。最后一个参数 `true` 让共享函数把移出的 7 个符号一并写入。默认计时的输出槽已有 2 MiB + 224 B，`prepare_output` 直接返回它的地址。"
+      "file": "FastTTEncode.h",
+      "pattern": "^      rebuild_global\\(inputs, k, symbols, out\\.plus != nullptr, out\\.plus \\? out\\.plus : out\\.minus\\);$",
+      "description": "## 直接重建一份长 G\n\n**调用路径 · 重编码一份 G**  \n`ErasureCodeTsxLrcDecode.cc` → `decode_chunks()`  \n↳ `ErasureCodeTsxLrc.cc` → `write_parities()`  \n↳ `FastTTEncode.h` → `fasttt::encode_parities()`\n\n缺 G+ 时 `out.plus` 指向 8 号槽，另外三个输出为空。缺 G− 时只有 `out.minus` 指向 9 号槽。所有数据都在，每个符号只有一个去处，所以两版都调用 `rebuild_global`，按列求完直接写，跳过分窗累加。\n\n每片 2 MiB 时 `symbols=65536`。这是输入符号数。输出还包含 7 个移位符号，因此 `prepare_output` 取到的 G 槽长 2 MiB + 224 B。"
     },
     {
       "title": "单独算首尾，再对齐中间列",
       "file": "FastTTVertical.h",
       "pattern": "^  const auto edge = \\[&\\]\\(int t\\) \\{$",
-      "description": "## 单独算首尾，再对齐中间列\n\n**调用路径 · 解码 · 单独重建 G**  \n`ceph_erasure_code_benchmark.cc` → `decode()` → `run_preallocated()` → `run_once()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `repair_one()`  \n↳ `FastTTVertical.h` → `fasttt::rebuild_global()`\n\n一片有 `n` 个符号，一个符号占 32 B。以 G+ 为例，`G+[0]` 只有 D0[0]，`G+[1]` 有 D0[1] 和 D1[0]。移位把部分输入推到了末尾，最后一列 `G+[n+6]` 只剩 D7[n−1]。两端的有效输入数在变，`edge(t)` 只异或下标落在数据片内的项。\n\n代码先算尾部，再算开头。这两段都使用原始输入地址。接着把每个输入指针移到第 7 列需要的位置，**只改本次调用的读指针**，数据留在原地。\n\n| 第 7 列 | D0 | D1 | … | D7 |\n| --- | --- | --- | --- | --- |\n| G+ | D0[7] | D1[6] | … | D7[0] |\n| G− | D0[0] | D1[1] | … | D7[7] |\n\n从第 7 列到第 n−1 列，八片都参与，下一列只要各指针同时向后取一个符号。若测试片太短，`n < k`，首尾已覆盖全部输出。"
+      "description": "## 单独算首尾，再对齐中间列\n\n**调用路径 · 解码 · 单独重建 G**  \n`ceph_erasure_code_benchmark.cc` → `decode()` → `run_preallocated()` → `run_once()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()`  \n↳ `ErasureCodeTsxLrc.cc` → `write_parities()`  \n↳ `FastTTEncode.h` → `fasttt::encode_parities()`  \n↳ `FastTTVertical.h` → `fasttt::rebuild_global()`\n\n一片有 `n` 个符号，一个符号占 32 B。以 G+ 为例，`G+[0]` 只有 D0[0]，`G+[1]` 有 D0[1] 和 D1[0]。移位把部分输入推到了末尾，最后一列 `G+[n+6]` 只剩 D7[n−1]。两端的有效输入数在变，`edge(t)` 只异或下标落在数据片内的项。\n\n代码先算尾部，再算开头。这两段都使用原始输入地址。接着把每个输入指针移到第 7 列需要的位置，**只改本次调用的读指针**，数据留在原地。\n\n| 第 7 列 | D0 | D1 | … | D7 |\n| --- | --- | --- | --- | --- |\n| G+ | D0[7] | D1[6] | … | D7[0] |\n| G− | D0[0] | D1[1] | … | D7[7] |\n\n从第 7 列到第 n−1 列，八片都参与，下一列只要各指针同时向后取一个符号。若测试片太短，`n < k`，首尾已覆盖全部输出。"
     },
     {
       "title": "垂直遍历一次算四列",
       "file": "FastTTVertical.h",
       "pattern": "^  for \\(; t \\+ unroll <= count; t \\+= unroll\\) \\{$",
-      "description": "## 垂直遍历一次算四列\n\n**调用路径 · 解码 · 单独重建 G**  \n`ceph_erasure_code_benchmark.cc` → `decode()` → `run_preallocated()` → `run_once()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `repair_one()`  \n↳ `FastTTVertical.h` → `fasttt::rebuild_global()` → `xor_columns()`\n\n进入这里时 `output` 指向 G[7]，`count=n−7`。循环里的 `t=0` 表示中间段的第一列。第一次循环有四个独立的部分和，分别对应 G[7]、G[8]、G[9]、G[10]。\n\n以 G+ 为例，先从 D0 连读第 7～10 个下标，再从 D1 连读第 6～9 个下标，分别异或到四个部分和里，直到加入 D7[0..3]。四列各自写回一次。剩下不足四列的部分由下方循环逐列完成。\n\n这就是原版的 **vertical pattern**。每个部分和沿着一列汇集八个输入。一次展开四列，方向和边界已经在上一步处理完。返回 `repair_one` 后这次修复就结束了。下面看同样只缺一片，但经过选片的调用。"
+      "description": "## 垂直遍历一次算四列\n\n**调用路径 · 解码 · 单独重建 G**  \n`ceph_erasure_code_benchmark.cc` → `decode()` → `run_preallocated()` → `run_once()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()`  \n↳ `ErasureCodeTsxLrc.cc` → `write_parities()`  \n↳ `FastTTEncode.h` → `fasttt::encode_parities()`  \n↳ `FastTTVertical.h` → `fasttt::rebuild_global()` → `xor_columns()`\n\n进入这里时 `output` 指向 G[7]，`count=n−7`。循环里的 `t=0` 表示中间段的第一列。第一次循环有四个独立的部分和，分别对应 G[7]、G[8]、G[9]、G[10]。\n\n以 G+ 为例，先从 D0 连读第 7～10 个下标，再从 D1 连读第 6～9 个下标，分别异或到四个部分和里，直到加入 D7[0..3]。四列各自写回一次。剩下不足四列的部分由下方循环逐列完成。\n\n这就是原版的 **vertical pattern**。每个部分和沿着一列汇集八个输入。一次展开四列，方向和边界已经在上一步处理完。经 `encode_parities` 返回后这次修复就结束了。下面看同样只缺一片，但经过选片的调用。"
     },
     {
       "title": "只缺 D2 或只缺 L0",
       "file": "ErasureCodeTsxLrcDecode.cc",
       "pattern": "^void ErasureCodeTsxLrc::solve_local_vertical\\(int group\\) const$",
-      "description": "## 只缺 D2 或只缺 L0\n\n**调用路径 · 解码 · 仅需组内 XOR**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()` → `solve_local_vertical()`\n\n回到脚本打开选片的正确性校验。只缺 D2 时，实际只送入四片，L0 独立解 D2，`sources` 的前四项依次是 D0、D1、L0、D3。只缺 L0 时，前四项就是 D0～D3。两种情况下都把四个同位置的值异或，直接写入目标。\n\n`fasttt::xor_columns` 与普通 FastTT 共用。这里的“四列”指每轮处理 t 到 t+3 四个符号位置，每列独立累加，和组里有几片无关。例如 k=6 时，每列读三份输入，仍一次算四列。尾部不足四列就逐列做完。\n\n没有 G 要处理，`decode_windows` 调用这个函数后即可返回。若同时还要处理 G，仍按列计算，直接把本列数据送给 G，见 [用 L1 补全 D4][FastTT-LRC 05 局部求解与全局消元#2]。"
+      "description": "## 只缺 D2 或只缺 L0\n\n**调用路径 · 解码 · 仅需组内 XOR**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()` → `solve_local_vertical()`\n\n打开选片后，缺 D2 只拿到 D0、D1、D3 和 L0。这里沿联合解码的入口走到 `solve_local_vertical`，用 L0 占 D2 的位置，再交给 `xor_columns`。\n\n若改为缺 L0，收到的是 D0～D3。`erased={10}` 只含校验，直接走 `write_parities → encode_parities` 的同列分支。它仅取第 0 组的四个指针，不接触未读的第 1 组。缺两份 L 时则分别处理两组。\n\n两种请求共用同一个按列 XOR 内核。每轮展开四个符号与组内片数无关。"
     },
     {
       "title": "只缺一份 G 时直接写完整结果",
       "file": "ErasureCodeTsxLrcDecode.cc",
-      "pattern": "^void ErasureCodeTsxLrc::rebuild_global_vertical\\(int row\\)$",
-      "description": "## 只缺一份 G 时直接写完整结果\n\n**调用路径 · 解码 · 单独重建 G**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()` → `rebuild_global_vertical()`\n\n脚本里的 `global-plus` 只擦除 8 号 G+，`global-minus` 只擦除 9 号 G−。选片后只送入八个 D，未传入其余健康校验，因此仍经过通用入口。此时两个 L 都不用修。`sources` 按 D0～D7 排列，`maperasure[row].output` 已经指向缺失 G 的最终地址。\n\n只有一个输出，直接按输出列异或即可。每列在寄存器中算完再写一次，无需给输出清零、保存部分和或做 Two-tone 消元。普通 FastTT 的 `reencode_one_coding_chunk` 也进入同一个 `fasttt::rebuild_global`。下一步看它怎样让移位后的八个输入按列对齐。"
+      "pattern": "^  const auto erased = targets \\& \\~inputs;$",
+      "description": "## 只缺一份 G 时直接写完整结果\n\n**调用路径 · 选片后只补一份 G**  \n`ErasureCodeTsxLrcDecode.cc` → `decode_chunks()`\n\n脚本 `global-plus` 要求恢复 8 号片。选片后只收到 D0～D7。虽然输出表中的 G−、L0、L1 也有空槽，它们只是没读进来。\n\n`targets={8}`，`inputs={0,…,7}`，所以 `erased={8}`。它完全落在 `layout.parities={8,9,10,11}` 内，直接交给 `write_parities`。计算过程和 [直接重建一份长 G][FastTT-LRC 06 其他擦除如何走同一流程#4] 一样。最后 `erase_if` 移除未读也不需要的三个槽。下一步看还要修 D2 时的区别。"
     },
     {
       "title": "D2 和 G+ 同缺时怎样共用输入",
       "file": "ErasureCodeTsxLrcDecode.cc",
       "pattern": "^      store_symbol\\(repair\\.output \\+ t, sum\\);$",
-      "description": "## D2 和 G+ 同缺时怎样共用输入\n\n**调用路径 · 解码 · 局部修数据并重建 G**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()` → `substitute_vertical()`\n\n`local[0].output` 指向 D2，G+ 绑定自身，G− 留空。看第二窗的第 20 列。默认每组四片，这一窗距片首和片尾都至少 7 列，移位不会越界，函数上半段直接展开四个输入。\n\n```text\na,b,c,d  = D0[20], D1[20], L0[20], D3[20]\nsum      = (a ⊕ b) ⊕ (c ⊕ d) = D2[20]\n```\n\n写出 D2[20] 后，`missing=2` 让 `c=sum`。现在四个值都是数据，依次异或到 G+[20..23]。L0 没有混进 G+，也不用回读 D2。组 1 的数据随后按片加入 G+。"
+      "description": "## D2 和 G+ 同缺时怎样共用输入\n\n**调用路径 · 解码 · 局部修数据并重建 G**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `repair_data()` → `decode_windows()` → `substitute_vertical()`\n\n`local[0].output` 指向 D2，G+ 绑定自身，G− 留空。看第二窗的第 20 列。默认每组四片，这一窗距片首和片尾都至少 7 列，移位不会越界，函数上半段直接展开四个输入。\n\n```text\na,b,c,d  = D0[20], D1[20], L0[20], D3[20]\nsum      = (a ⊕ b) ⊕ (c ⊕ d) = D2[20]\n```\n\n写出 D2[20] 后，`missing=2` 让 `c=sum`。现在四个值都是数据，依次异或到 G+[20..23]。L0 没有混进 G+，也不用回读 D2。组 1 的数据随后按片加入 G+。"
     },
     {
       "title": "只缺 L0 和 G+ 时谁参加代入",
       "file": "ErasureCodeTsxLrcDecode.cc",
       "pattern": "^      if \\(plus\\) \\{$",
-      "description": "## 只缺 L0 和 G+ 时谁参加代入\n\n**调用路径 · 解码 · 局部重建校验**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()` → `substitute_vertical()`\n\n改为 L0 和 G+ 丢失。组 0 四份数据都在，`sum` 直接写到 L0。`repair.missing=-1`，上面四个替换条件都不成立，`a,b,c,d` 仍分别是 D0～D3 的同列值。\n\n`p` 指向这一列 D0 对应的全局位置。G+ 的四个目标地址从 `p` 起每次前进 32 B。如果还缺 G−，它从自己的 `p` 起每次后退 32 B，因为 `7−j` 随片号增加而减小。两行都只接收四份数据，L0 不再参与。"
+      "description": "## 只缺 L0 和 G+ 时谁参加代入\n\n**调用路径 · 解码 · 局部重建校验**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `repair_data()` → `decode_windows()` → `substitute_vertical()`\n\n改为 L0 和 G+ 丢失。组 0 四份数据都在，`sum` 直接写到 L0。`repair.missing=-1`，上面四个替换条件都不成立，`a,b,c,d` 仍分别是 D0～D3 的同列值。\n\n`p` 指向这一列 D0 对应的全局位置。G+ 的四个目标地址从 `p` 起每次前进 32 B。如果还缺 G−，它从自己的 `p` 起每次后退 32 B，因为 `7−j` 随片号增加而减小。两行都只接收四份数据，L0 不再参与。"
     },
     {
       "title": "只用一份 G 解两片",
-      "file": "ErasureCodeTsxLrcDecode.cc",
+      "file": "FastTTDecode.h",
       "pattern": "^  for \\(size_t begin = 0; begin < size \\+ window_bytes; begin \\+= window_bytes\\) \\{$",
-      "description": "## 只用一份 G 解两片\n\n**调用路径 · 解码 · 单向联合解码**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()`\n\n缺 D0、D1 时，G+ 解 D0，L0 解 D1。G− 没有任务。循环上限多出一窗，好在输入全部代入后解完最后一窗。\n\n第一窗读第 0～15 列，G+ 先把 D0 槽准备到下标 22，因为 D7[15] 要写到那里。虽然 G+ 对齐 D0，代码仍沿用 k=8 的统一顺序，代入第二窗后才解第一窗。\n\n解到 D1[15] 时，用它消掉 D0 槽下标 16 的一项。这个位置已有初值和幸存数据的贡献，后面无需重新初始化。"
+      "description": "## 只用一份 G 解两片\n\n**调用路径 · 解码 · 单向联合解码**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `repair_data()` → `decode_windows()`  \n↳ `FastTTDecode.h` → `decode_horizontal()`\n\n缺 D0、D1 时，G+ 解 D0，L0 解 D1。G− 没有任务。两组都没有独立任务，又只有一份同列校验参与，因而和普通版共用这段分窗循环。\n\n进入循环前已为 D2～D7 各绑定一个 `Survivor`。`data` 指向原数据，`to` 记录目标偏移和同列槽。普通版用 P0，六片都更新 D1 槽。这里用 L0，只有 D2、D3 更新 D1 槽，D4～D7 的 `to.local` 为空。\n\n循环上限多出一窗，好在输入全部代入后解完最后一窗。\n\n第一窗读第 0～15 列，G+ 先把 D0 槽准备到下标 22，因为 D7[15] 要写到那里。虽然 G+ 对齐 D0，代码仍沿用 k=8 的统一顺序，代入第二窗后才解第一窗。\n\n解到 D1[15] 时，用它消掉 D0 槽下标 16 的一项。这个位置已有初值和幸存数据的贡献，后面无需重新初始化。"
     },
     {
       "title": "双 G 重建走哪条路径",
-      "file": "ErasureCodeTsxLrcDecode.cc",
-      "pattern": "^  const bool joint = plus\\.solves_joint_data\\(\\) \\|\\| minus\\.solves_joint_data\\(\\);$",
-      "description": "## 双 G 重建走哪条路径\n\n**调用路径 · 解码 · 两个 G 都丢失**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()`\n\n数据都在时，G+ 和 G− 映射给自身，`joint=false`。两份 G 都有输出，单份 G 的快捷路径不适用。每窗先将两份 G 的新增范围清零，再将每个 D 的符号按正反移位直接加入两个输出。两组都没有独立任务，均走 `substitute_horizontal`。\n\n两份 G 都不用于求数据，跳过消元。若还要补 L0，组 0 改用 `substitute_vertical` 算出同列 XOR，同时更新两个 G。L1 仍是只读输入，不能调用会写四份校验的编码器。\n\n若 L1 也丢失，入口就走 [四份校验全丢时直接重编][FastTT-LRC 06 其他擦除如何走同一流程#13]。"
+      "file": "FastTTEncode.h",
+      "pattern": "^    encode_windows<true, true, false>\\(inputs, k, width, size, out\\);$",
+      "description": "## 双 G 重建走哪条路径\n\n**调用路径 · 重建两份 G**  \n`ErasureCodeTsxLrcDecode.cc` → `decode_chunks()`  \n↳ `ErasureCodeTsxLrc.cc` → `write_parities()`  \n↳ `FastTTEncode.h` → `fasttt::encode_parities()`\n\n脚本 `both-globals` 擦掉 8、9。`out.plus`、`out.minus` 指向两个长槽，`sums={nullptr,nullptr}`。第三个模板参数为假，编译器会删去整段同列校验更新。普通版和 LRC 都执行这个循环。\n\n仍按 16 个符号分窗。每对相邻数据一次载入，同时给正反两条移位行贡献。首写直接赋值，重叠区才读改写，详见 [NMA 合并相邻片的贡献][FastTT-LRC 02 分窗编码与校验输出#12]。全程无须先给 G 清零，也无须消元。\n\n再擦掉 L0 时，`sums[0]` 指向 10 号槽，`sums[1]` 仍为空。选下面的 `encode_windows<true, true>`，前两对顺带生成 L0，后两对只写 G，健康的 L1 不参与。若只缺 G+ 和 L0，则选 `<true, false>`，跳过 G−。"
     },
     {
       "title": "四份校验全丢时直接重编",
       "file": "ErasureCodeTsxLrcDecode.cc",
-      "pattern": "^    return encode_chunks\\(want, decoded\\);$",
-      "description": "## 四份校验全丢时直接重编\n\n**调用路径 · 解码 · 全部校验重建**  \n`ErasureCodeTsxLrcDecode.cc` → `decode_chunks()`  \n↳ `ErasureCodeTsxLrc.cc` → `encode_chunks()` → `write_parities()`\n\n脚本的 `all-parities` 擦掉 8、9、10、11。四行都指向校验自身，D0～D7 全在，四个输出槽也已备好。普通 FastTT 丢光三份校验时直接重编，这里沿用相同判断原则。\n\n此时跳过建映射、按窗清零和逐片代入。编码器在第一次收到贡献时直接赋值，后续贡献才异或，还能让相邻数据共享一次 G 更新。即使传入的 `want` 只有校验片号，数据仍在 `decoded` 表里，编码器能直接读。"
+      "pattern": "^    r = write_parities\\(\\*decoded, erased\\);$",
+      "description": "## 四份校验全丢时直接重编\n\n**调用路径 · 四份校验全部重编**  \n`ErasureCodeTsxLrcDecode.cc` → `decode_chunks()`\n\n脚本 `all-parities` 擦掉 8、9、10、11。这时 `erased` 正好等于 `layout.parities`，调用 `write_parities` 时的输出集合和完整编码一致。D0～D7 已经在工作表里，因此直接复用分片计算，不再切一次原始对象。\n\n四份一起补和只补其中一份共用这里的分派。只要还缺数据，例如 D0、L0，就要转入下一步的联合修复，不能把 D0 的空槽当成输入。"
     },
     {
       "title": "L0 和 D0 都丢时谁来补 L0",
-      "file": "ErasureCodeTsxLrcDecode.cc",
-      "pattern": "^      const auto finish_local = \\[&\\]\\(const MappedParity& equation\\) \\{$",
-      "description": "## L0 和 D0 都丢时谁来补 L0\n\n**调用路径 · 对照 · 局部校验映射到自己**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()` → `two_tone_elimination()` → `eliminate()`\n\n此时 `G+ → D0`，`L0 → L0`。D0 也丢了，`vertical[0]=false`。`initialize` 先将 L0 本窗清零，接着逐片加入 D1、D2、D3。G+ 解出 D0[t] 后，`finish_local` 把它加到 L0[t]，校验立即完整。\n\n`equation.solves_joint_data()` 为假，L0 不再反馈给 G。若 G+ 也缺，改由 G− 解 D0，同一个 D0[t] 还会加入新 G+。"
+      "file": "FastTTDecode.h",
+      "pattern": "^      const auto finish_sum = \\[&\\]\\(const MappedParity& equation\\) \\{$",
+      "description": "## L0 和 D0 都丢时谁来补 L0\n\n**调用路径 · 对照 · 局部校验映射到自己**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `repair_data()` → `decode_windows()`  \n↳ `FastTTDecode.h` → `decode_horizontal()` → `two_tone_elimination()` → `eliminate()`\n\n此时 `G+ → D0`，`L0 → L0`。D0 也丢了，`vertical[0]=false`。`initialize` 先将 L0 本窗清零，接着逐片加入 D1、D2、D3。G+ 解出 D0[t] 后，`finish_sum` 把它加到 L0[t]，校验立即完整。\n\n`equation.solves_joint_data()` 为假，L0 不再反馈给 G。若 G+ 也缺，改由 G− 解 D0，同一个 D0[t] 还会加入新 G+。"
     },
     {
       "title": "没有可用 G+ 时反向解两片",
-      "file": "ErasureCodeTsxLrcDecode.cc",
+      "file": "FastTTDecode.h",
       "pattern": "^      const auto right = solve_minus \\? load_symbol\\(minus\\.output \\+ t\\) : _mm256_setzero_si256\\(\\);$",
-      "description": "## 没有可用 G+ 时反向解两片\n\n**调用路径 · 对照 · 反向移位**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()` → `two_tone_elimination()` → `eliminate()`\n\n缺 D0、D1、G+，四行是 `[8,1,0,—]`。L0 认领 D0，G− 认领 D1。编码时 D1[t] 写到 G−[t+6]，所以解码时把 G−[t+6] 拷入 D1 槽的下标 t。逐片代入已知项后剩下 `D1[t] ⊕ D0[t−1]`。\n\n从 `D0[−1]=0` 开始，先取 D1[t]，用 L0 求 D0[t]，再把 D0[t] 异或进 D1 槽的下标 t+1。两个结果也按各自移位加到 G+，无需另一套反向解码器。"
+      "description": "## 没有可用 G+ 时反向解两片\n\n**调用路径 · 对照 · 反向移位**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `repair_data()` → `decode_windows()`  \n↳ `FastTTDecode.h` → `decode_horizontal()` → `two_tone_elimination()` → `eliminate()`\n\n缺 D0、D1、G+，四行是 `[8,1,0,—]`。L0 认领 D0，G− 认领 D1。编码时 D1[t] 写到 G−[t+6]，所以解码时把 G−[t+6] 拷入 D1 槽的下标 t。逐片代入已知项后剩下 `D1[t] ⊕ D0[t−1]`。\n\n从 `D0[−1]=0` 开始，先取 D1[t]，用 L0 求 D0[t]，再把 D0[t] 异或进 D1 槽的下标 t+1。两个结果也按各自移位加到 G+，无需另一套反向解码器。"
     },
     {
       "title": "两端都能解时怎样补 L",
-      "file": "ErasureCodeTsxLrcDecode.cc",
+      "file": "FastTTDecode.h",
       "pattern": "^  const bool solve_minus = minus\\.solves_joint_data\\(\\);$",
-      "description": "## 两端都能解时怎样补 L\n\n**调用路径 · 对照 · 两份 G 与丢失的 L**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()` → `two_tone_elimination()`\n\n丢 D0、D1、L0 时，四行变成 `[0,1,10,—]`。G+ 对齐 D0，G− 对齐 D1。两份 G 在位置 t 需要的另一个缺片符号都是 t−1，早一轮已经处理过。\n\n本轮取出左右值，互相更新下一位置。再把两者一起加入 L0 槽中 D2 和 D3 的已知和。两端贡献后得到 L0[t]，不需要重复扫描 D0、D1。"
+      "description": "## 两端都能解时怎样补 L\n\n**调用路径 · 对照 · 两份 G 与丢失的 L**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `repair_data()` → `decode_windows()`  \n↳ `FastTTDecode.h` → `decode_horizontal()` → `two_tone_elimination()`\n\n丢 D0、D1、L0 时，四行变成 `[0,1,10,—]`。G+ 对齐 D0，G− 对齐 D1。两份 G 在位置 t 需要的另一个缺片符号都是 t−1，早一轮已经处理过。\n\n本轮取出左右值，互相更新下一位置。再把两者一起加入 L0 槽中 D2 和 D3 的已知和。两端贡献后得到 L0[t]，不需要重复扫描 D0、D1。"
     },
     {
       "title": "三片同组时中间行要消去两端",
-      "file": "ErasureCodeTsxLrcDecode.cc",
+      "file": "FastTTDecode.h",
       "pattern": "^          value = _mm256_xor_si256\\(value, left\\);$",
-      "description": "## 三片同组时中间行要消去两端\n\n**调用路径 · 对照 · 三片联合恢复**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()` → `two_tone_elimination()` → `eliminate()` → `finish_local()`\n\nD0、D1、D2 同缺，四行是 `[0,2,1,—]`。G+、G− 分别给出 D0[t] 和 D2[t]。它们来自同组，两个 `feedback.local` 都指向 D1 的槽，所以 L0 先后消去两端，得到 D1[t]。D1 再向两端的后续位置反馈。\n\n若另外还缺 D4，L1 会先独立求出 D4 并立刻补进两个 G 的方程，其余三行完全相同。"
+      "description": "## 三片同组时中间行要消去两端\n\n**调用路径 · 对照 · 三片联合恢复**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `repair_data()` → `decode_windows()`  \n↳ `FastTTDecode.h` → `decode_horizontal()` → `two_tone_elimination()` → `eliminate()` → `finish_sum()`\n\nD0、D1、D2 同缺，四行是 `[0,2,1,—]`。G+、G− 分别给出 D0[t] 和 D2[t]。它们来自同组，两个 `feedback.local` 都指向 D1 的槽，所以 L0 先后消去两端，得到 D1[t]。D1 再向两端的后续位置反馈。\n\n若另外还缺 D4，L1 会先独立求出 D4 并立刻补进两个 G 的方程，其余三行完全相同。"
     },
     {
       "title": "双组四缺片时两份 L 同时工作",
-      "file": "ErasureCodeTsxLrcDecode.cc",
-      "pattern": "^        finish_local\\(maperasure\\[L1\\]\\);$",
-      "description": "## 双组四缺片时两份 L 同时工作\n\n**调用路径 · 对照 · 四片联合恢复**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()` → `two_tone_elimination()` → `eliminate()`\n\nD0、D1、D4、D5 同缺，两组都不能先局部求解。按缺片编号映射 `G+ → D0、L0 → D1、L1 → D4、G− → D5`。两端就绪时，两份 L 分别只剩一个未知量。\n\n```text\nD1[t] = L0 的残差[t] ⊕ D0[t]\nD4[t] = L1 的残差[t] ⊕ D5[t]\n```\n\n两行各自把结果推到两个 G 的后续位置。这里能看到 LRC 扩展的关键，原 FastTT 的中间一行现在可以由两条互不混组的局部方程承担。"
+      "file": "FastTTDecode.h",
+      "pattern": "^        finish_sum\\(\\*second\\);$",
+      "description": "## 双组四缺片时两份 L 同时工作\n\n**调用路径 · 对照 · 四片联合恢复**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `repair_data()` → `decode_windows()` → `two_tone_elimination()`  \n↳ `FastTTDecode.h` → `fasttt::two_tone_elimination()` → `eliminate()`\n\nD0、D1、D4、D5 同缺，两组都不能先局部求解。两条同列行都有效，走分组循环，传入 `first=L0`、`second=&L1`。按缺片编号映射 `G+ → D0、L0 → D1、L1 → D4、G− → D5`。两端就绪时，两份 L 分别只剩一个未知量。\n\n```text\nD1[t] = L0 的残差[t] ⊕ D0[t]\nD4[t] = L1 的残差[t] ⊕ D5[t]\n```\n\n两行各自把结果推到两个 G 的后续位置。这里能看到 LRC 扩展的关键，原 FastTT 的中间一行现在可以由两条互不混组的局部方程承担。"
     },
     {
       "title": "中间窗口提前选定目标行",
-      "file": "ErasureCodeTsxLrcDecode.cc",
-      "pattern": "^    char\\* primary = plus\\.output \\? plus\\.output \\+ begin \\+ to\\.plus : minus\\.output \\+ begin \\+ to\\.minus;$",
-      "description": "## 中间窗口提前选定目标行\n\n**调用路径 · 解码 · 完整窗口内的直接代入**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()` → `substitute_horizontal()`\n\n以 D0、D1、D2 同缺为例，`G+ → D0`、`G− → D2`、`L0 → D1`。任选离片首片尾都至少 7 个符号的一窗，最远移位也不会越界，`interior=true`。\n\n处理 D3 时，`primary` 指向 D0 槽本窗起点后 3 个符号，`secondary` 指向 D2 槽本窗起点前 1 个符号（G− 的移位 4 减去基准 5）。`sum` 指向 D1 槽。只有 G− 有任务时，G− 就是 `primary`。"
+      "file": "FastTTDecode.h",
+      "pattern": "^  char\\* primary = plus\\.output \\? plus\\.output \\+ begin \\+ to\\.plus : minus\\.output \\+ begin \\+ to\\.minus;$",
+      "description": "## 中间窗口提前选定目标行\n\n**调用路径 · 解码 · 完整窗口内的直接代入**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `repair_data()` → `decode_windows()`  \n↳ `FastTTDecode.h` → `decode_horizontal()` → `substitute()`\n\n以 D0、D1、D2 同缺为例，`G+ → D0`、`G− → D2`、`L0 → D1`。任选离片首片尾都至少 7 个符号的一窗，最远移位也不会越界，`interior=true`。\n\n处理 D3 时，`primary` 指向 D0 槽本窗起点后 3 个符号，`secondary` 指向 D2 槽本窗起点前 1 个符号（G− 的移位 4 减去基准 5）。`sum` 指向 D1 槽。只有 G− 有任务时，G− 就是 `primary`。"
     },
     {
       "title": "一次加载怎样更新一到三处",
-      "file": "ErasureCodeTsxLrcDecode.cc",
-      "pattern": "^        \\(xor_symbol\\(rows \\+ i, value\\), \\.\\.\\.\\);$",
-      "description": "## 一次加载怎样更新一到三处\n\n**调用路径 · 解码 · 循环内只做加载和 XOR**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()` → `substitute_horizontal()` → `update()`\n\n`update` 总是先更新 `primary`。`rows` 表示其余目的地址。C++ 的折叠表达式会为每个额外地址生成一次 `xor_symbol`，没有额外的数组或符号缓冲。\n\nD3 的这一窗调用 `update(secondary, sum + begin)`，一份值写三处。D4 属于另一个组，不更新 L0，调用 `update(secondary)`。若只有一份 G 且本组无需 XOR，调用 `update()`，只写第一处。"
+      "file": "FastTTDecode.h",
+      "pattern": "^      \\(xor_symbol\\(rows \\+ i, value\\), \\.\\.\\.\\);$",
+      "description": "## 一次加载怎样更新一到三处\n\n**调用路径 · 解码 · 循环内只做加载和 XOR**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `repair_data()` → `decode_windows()`  \n↳ `FastTTDecode.h` → `decode_horizontal()` → `substitute()` → `update()`\n\n`update` 总是先更新 `primary`。`rows` 表示其余目的地址。C++ 的折叠表达式会为每个额外地址生成一次 `xor_symbol`，没有额外的数组或符号缓冲。\n\nD3 的这一窗调用 `update(secondary, sum + begin)`，一份值写三处。D4 属于另一个组，不更新 L0，调用 `update(secondary)`。若只有一份 G 且本组无需 XOR，调用 `update()`，只写第一处。"
     },
     {
       "title": "跟踪 D0 槽的第 7 个符号",
-      "file": "ErasureCodeTsxLrcDecode.cc",
-      "pattern": "^    if \\(!interior\\) \\{$",
-      "description": "## 跟踪 D0 槽的第 7 个符号\n\n**调用路径 · 解码 · 回到第一窗核对读写**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `decode_windows()` → `substitute_horizontal()`\n\n仍然丢 D0、D1、D2，回到片首 `[0,16)`。令 A 为 D0 的输出槽。这里的每个符号都先通过边界判断。\n\n```text\n初值     A[7] = G+[7]\n组 0     A[7] ^= D3[4]\n组 1     A[7] ^= D4[3]、D5[2]、D6[1]、D7[0]（各一次）\n消元     A[7] ^= D2[5]，随后 ^= D1[6]\n取结果   A[7] 已是 D0[7]\n```\n\nA[7] 共写 8 次、读 8 次。代入阶段逐片更新同一地址，换来更简单的循环。输入符号仍各读一次。这里数的是 32 B 加载和写回，实际访问哪级缓存需要另测。"
+      "file": "FastTTDecode.h",
+      "pattern": "^  if \\(!interior\\) \\{$",
+      "description": "## 跟踪 D0 槽的第 7 个符号\n\n**调用路径 · 解码 · 回到第一窗核对读写**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()` → `repair_data()` → `decode_windows()`  \n↳ `FastTTDecode.h` → `decode_horizontal()` → `substitute()`\n\n仍然丢 D0、D1、D2，回到片首 `[0,16)`。令 A 为 D0 的输出槽。这里的每个符号都先通过边界判断。\n\n```text\n初值     A[7] = G+[7]\n组 0     A[7] ^= D3[4]\n组 1     A[7] ^= D4[3]、D5[2]、D6[1]、D7[0]（各一次）\n消元     A[7] ^= D2[5]，随后 ^= D1[6]\n取结果   A[7] 已是 D0[7]\n```\n\nA[7] 共写 8 次、读 8 次。代入阶段逐片更新同一地址，换来更简单的循环。输入符号仍各读一次。这里数的是 32 B 加载和写回，实际访问哪级缓存需要另测。"
     },
     {
       "title": "哪些请求无法匹配完",
@@ -138,14 +138,14 @@
     {
       "title": "目标或输入变了就重新映射",
       "file": "ErasureCodeTsxLrcDecode.cc",
-      "pattern": "^    const int r = map_erasures\\(targets, inputs\\);$",
-      "description": "## 目标或输入变了就重新映射\n\n**调用路径 · 对照 · 未选片或输入变化**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()`\n\n多片请求没有调用选片时，解码器用 `want` 和实际收到的 `chunks` 自行构造四行。选片之后换输入也走这里。只替换 G+ 为 G− 时，D0、D1 的映射就要反过来。\n\n接口测试 `test_changed_selection` 还覆盖相同输入但要求多补 L1 的请求。两个集合任何一个变化，旧决定都不应继续用。"
+      "pattern": "^    r = reuse \\? 0 : map_erasures\\(targets, inputs\\);$",
+      "description": "## 目标或输入变了就重新映射\n\n**调用路径 · 对照 · 未选片或输入变化**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `decode()` → `decode_once()`  \n↳ `ErasureCode.cc` → `decode()` → `_decode()`  \n↳ `ErasureCodeTsxLrcDecode.cc` → `decode_chunks()`\n\n需要求解数据的多片请求没有调用选片时，解码器用 `want` 和实际收到的 `chunks` 自行构造四行。选片之后换输入也走这里。只替换 G+ 为 G− 时，D0、D1 的映射就要反过来。\n\n接口测试 `test_changed_selection` 还覆盖相同输入但要求多补 L1 的请求。两个集合任何一个变化，旧决定都不应继续用。"
     },
     {
       "title": "默认测速如何复用长片",
       "file": "ceph_erasure_code_benchmark.cc",
       "pattern": "^int ErasureCodeBench::run_preallocated\\(ErasureCodeInterfaceRef code,$",
-      "description": "## 默认测速如何复用长片\n\n**调用路径 · 计时 · 复用输出**  \n`ceph_erasure_code_benchmark.cc` → `encode()` 或 `decode()` → `run_preallocated()` → `run_once()`\n\n前面跟的是选片和正确性检查。默认测速时，程序先完整编码一次取得实际长度。以单缺 G+ 为例，`work[8]` 一开始就有 2 MiB + 224 B，其他 11 片借用原件，`inputs` 也保留这 11 片。预热后才开始计时，重复执行 `decode_chunks({8}, inputs, &work)`。这时会在入口直接调用 `repair_one`。编码同理，复用全部校验槽。\n\n开启 `--verify` 会在计时后核对答案和输出地址。这样排除了每次向 Ceph 申请和扩展输出的成本，尾部计算依然会执行。要测分配成本用 `--public`。"
+      "description": "## 默认测速如何复用长片\n\n**调用路径 · 计时 · 复用输出**  \n`ceph_erasure_code_benchmark.cc` → `encode()` 或 `decode()` → `run_preallocated()` → `run_once()`\n\n前面跟的是选片和正确性检查。默认测速时，程序先完整编码一次取得实际长度。以单缺 G+ 为例，`work[8]` 一开始就有 2 MiB + 224 B，其他 11 片借用原件，`inputs` 也保留这 11 片。预热后才开始计时，重复执行 `decode_chunks({8}, inputs, &work)`。这里直接让 `write_parities` 绑定 8 号槽，进入 `encode_parities → rebuild_global`。编码同理，复用全部校验槽。\n\n开启 `--verify` 会在计时后核对答案和输出地址。这样排除了每次向 Ceph 申请和扩展输出的成本，尾部计算依然会执行。要测分配成本用 `--public`。"
     },
     {
       "title": "用独立方程计数核对整套规则",

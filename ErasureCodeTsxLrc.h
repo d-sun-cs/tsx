@@ -12,27 +12,7 @@
 #include <hiredis/hiredis.h>
 #include "erasure-code/ErasureCode.h"
 
-namespace fasttt_lrc {
-constexpr unsigned shift_bytes = 32;
-static_assert(shift_bytes == sizeof(__m256i));
-constexpr int window_symbols = 16;
-constexpr std::size_t window_bytes = window_symbols * shift_bytes;
-
-inline __m256i load_symbol(const char* data)
-{
-  return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data));
-}
-
-inline void store_symbol(char* data, __m256i value)
-{
-  _mm256_storeu_si256(reinterpret_cast<__m256i*>(data), value);
-}
-
-inline void xor_symbol(char* output, __m256i value)
-{
-  store_symbol(output, _mm256_xor_si256(load_symbol(output), value));
-}
-} // namespace fasttt_lrc
+#include "FastTTDecode.h"
 
 class ErasureCodeTsxLrc final : public ceph::ErasureCode {
 public:
@@ -52,7 +32,7 @@ public:
 
 private:
   // One window of substitution must cover the largest shift (k - 1).
-  static constexpr int max_data_chunks = fasttt_lrc::window_symbols;
+  static constexpr int max_data_chunks = fasttt::window_symbols;
   using Chunks = std::map<int, ceph::bufferlist>;
   using ShardIds = std::bitset<max_data_chunks + 4>;
   using RedisReply = std::unique_ptr<redisReply, decltype(&freeReplyObject)>;
@@ -61,7 +41,7 @@ private:
   struct Layout {
     int k = 8;
     unsigned tail_bytes = 0;
-    std::set<int> globals;
+    ShardIds parities;
 
     void init(int data_chunks);
     int group_size() const { return k / 2; }
@@ -107,19 +87,8 @@ private:
     int store(const std::set<int>& ids, unsigned size, Chunks& work);
   } tails{layout};
 
-  // These views borrow the current decode's buffers only.
-  struct ParityInput {
-    const char* main = nullptr;
-    std::size_t main_size = 0;
-    RedisReply tail{nullptr, freeReplyObject};
-  };
-
-  // D[j][t] reaches at most two shifted global rows and one same-group local row.
-  struct Contribution {
-    std::ptrdiff_t plus = 0;
-    std::ptrdiff_t minus = 0;
-    char* local = nullptr;
-  };
+  using Contribution = fasttt::Contribution;
+  using MappedParity = fasttt::MappedParity;
 
   // Exactly one erasure within a group. The output is either D or L.
   struct LocalRepair {
@@ -131,36 +100,24 @@ private:
   // Data still unknown at the joint stage have a null entry.
   std::array<const char*, max_data_chunks> sources{};
 
-  // Only the global stage uses these rows. It may also need L0 or L1.
-  struct MappedParity {
-    ParityInput input;
-    Contribution feedback;        // Where a solved data symbol must go next.
-    char* output = nullptr;
-    std::size_t pivot = 0;         // Shift of the target data in this parity.
-    std::size_t length = 0;
-    bool solves_joint_data() const { return input.main != nullptr; }
-    void initialize(std::size_t begin, std::size_t end) const;
-    template<bool CheckEdges>
-    void add(std::size_t t, std::ptrdiff_t shift, __m256i value) const;
-  };
   std::array<MappedParity, 4> maperasure;
 
   unsigned chunk_bytes = 0;
 
-  void write_parities(Chunks& work) const;
+  int write_parities(Chunks& work, ShardIds targets);
   char* prepare_output(int id, Chunks& work) const;
 
   static ShardIds shard_ids(const auto& ids);
   int map_erasures(ShardIds want, ShardIds inputs);
   void collect_helpers(ShardIds inputs, std::set<int>* minimum) const;
 
-  void repair_one(int id, Chunks& work) const;
+  int repair_data(ShardIds inputs, Chunks& work);
+  void repair_one_data(int id, Chunks& work) const;
   void bind_local_repairs(ShardIds inputs, Chunks& work);
-  int bind_maperasure(Chunks& work);
+  int bind_maperasure(Chunks& work, RedisReply* replies);
   Contribution destinations(int data) const;
   void decode_windows();
   void solve_local_vertical(int group) const;
-  void rebuild_global_vertical(int row);
   void substitute_horizontal(int group, std::size_t begin, std::size_t end) const;
   void substitute_vertical(int group, std::size_t begin, std::size_t end) const;
   void two_tone_elimination(std::size_t begin, std::size_t end) const;

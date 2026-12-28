@@ -121,6 +121,10 @@ measure local-data decode 4 2
 measure local-parity decode 4 10
 measure global-plus decode 8 8
 measure global-minus decode 8 9
+measure plus-and-local decode 8 8 10
+measure minus-and-local decode 8 9 10
+measure both-globals decode 8 8 9
+measure both-globals-and-local decode 8 8 9 10
 measure joint-pair decode 8 0 1
 measure data-and-local-parity decode 8 0 10
 measure local-and-joint decode 8 0 1 4 9
@@ -137,7 +141,7 @@ if "${cmd[@]}" > "$out/$name.log" 2>&1; then status=0; else status=$?; fi
 }
 printf '%s,1,EXPECTED_REJECTION\n' "$name" >> "$out/checks.csv"
 echo "EXPECTED_REJECTION $mode planner: 0 1 8 9"
-echo "PASS: $checked byte-checked repairs, 1 expected rejection, 12 timing cases. Logs and CSV: $out"
+echo "PASS: $checked byte-checked repairs, 1 expected rejection, 16 timing cases. Logs and CSV: $out"
 if $preallocate; then
   echo "Preallocated chunks, all survivors supplied. Helper counts and bytes refer to separate minimum checks."
 else

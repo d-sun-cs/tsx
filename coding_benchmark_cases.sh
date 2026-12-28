@@ -3,7 +3,7 @@
 set -euo pipefail
 if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
   echo "Usage: bash coding_benchmark_cases.sh [--public|--redis] [k=8] [m=3] [chunk-KiB=2048] [iterations-per-case=2000]"
-  echo "Default (preallocated): TSX (inline), ISA and Jerasure, 6+3 or 8+3, no Redis."
+  echo "Default (preallocated): TSX (inline), ISA Vandermonde, ISA Cauchy and Jerasure, 6+3 or 8+3, no Redis."
   echo "--public includes allocation. --redis reproduces the original public API runs and ablations."
   exit 0
 fi
@@ -48,7 +48,7 @@ if $preallocate; then
 else
   scope=public_all_survivors
 fi
-printf 'plugin,k,m,workload,data_lost,parity_lost,seconds,KiB,GB_s,GiB_s,timing_scope\n' > "$out/results.csv"
+printf 'plugin,k,m,workload,data_lost,parity_lost,seconds,KiB,GB_s,GiB_s,timing_scope,isa_policy\n' > "$out/results.csv"
 # The benchmark prepares input outside its timer; explicit --erased decode is timed only.
 measure() {
   local work=$1 data=$2 parity=$3
@@ -57,29 +57,37 @@ measure() {
   local cmd=(taskset -c "$cpu" "$bench" --erasure-code-dir "$plugins"
     "${args[@]}" -s "$((k*chunk*1024))" -w "$work" "$@")
   printf '%q ' "${cmd[@]}" -i "$iterations" >> "$out/commands.log"; printf '\n' >> "$out/commands.log"
-  if ! "${cmd[@]}" -i 2 > "$stem.warmup.log" 2>&1 ||
+  if ! "${cmd[@]}" -v -i 2 > "$stem.warmup.log" 2>&1 ||
      ! "${cmd[@]}" -i "$iterations" > "$stem.log" 2>&1; then
     tail -40 "$stem"*.log >&2; echo "FAILED: $stem" >&2; exit 1
   fi
-  awk -v scope="$scope" -v p="$plugin" -v k="$k" -v m="$m" -v w="$work" -v d="$data" -v c="$parity" \
+  local isa_policy=
+  if [[ $plugin == isa-* ]]; then
+    grep -q '^isa_policy=256 ' "$stem.warmup.log" || {
+      echo "Rebuild ceph_erasure_code_benchmark_tsx to enable the 256-bit ISA baseline" >&2; exit 1;
+    }
+    isa_policy=256
+  fi
+  awk -v isa="$isa_policy" -v scope="$scope" -v p="$plugin" -v k="$k" -v m="$m" -v w="$work" -v d="$data" -v c="$parity" \
     -v expected="$((iterations*k*chunk))" '
     NF==2 && $1 ~ /^[0-9]+(\.[0-9]+)?$/ && $2 ~ /^[0-9]+$/ {s=$1; b=$2; n++}
     END {if(n!=1 || s<=0 || b!=expected) exit 1;
-      printf "%s,%d,%d,%s,%d,%d,%.9f,%.0f,%.6f,%.6f,%s\n",p,k,m,w,d,c,s,b,b*1024/s/1e9,b/s/1048576,scope}
+      printf "%s,%d,%d,%s,%d,%d,%.9f,%.0f,%.6f,%.6f,%s,%s\n",p,k,m,w,d,c,s,b,b*1024/s/1e9,b/s/1048576,scope,isa}
   ' "$stem.log" >> "$out/results.csv" || { echo "Invalid timing output: $stem.log" >&2; exit 1; }
   echo "PASS $plugin $work, data_lost=$data parity_lost=$parity"
 }
-algorithms=("$fasttt" isa jerasure)
+algorithms=("$fasttt" isa-reed_sol_van isa-cauchy jerasure)
+if $redis; then algorithms=("$fasttt" isa-cauchy jerasure); fi  # Historical paper comparison
 if $redis && [[ "$k,$m" == 8,3 ]]; then algorithms+=(tsxnaive tsxmap tsxwin tsxmerge); fi
 for plugin in "${algorithms[@]}"; do
-  args=(-p "$plugin" -P "k=$k" -P "m=$m")
+  args=(-p "${plugin%%-*}" -P "k=$k" -P "m=$m")
   if $preallocate; then
     args+=(--verify --decode-only-erased)
   else
     args+=(--public)
     if $redis && [[ $plugin == tsx ]]; then args+=(-P mode=fasttt-redis); fi
   fi
-  case "$plugin" in isa) args+=(-P technique=cauchy);; jerasure) args+=(-P technique=cauchy_good);; esac
+  case "$plugin" in isa-*) args+=(-P "technique=${plugin#isa-}");; jerasure) args+=(-P technique=cauchy_good);; esac
   measure encode 0 0
   for ((e=1; e<=m; e++)); do
     for ((data=0; data<=e; data++)); do

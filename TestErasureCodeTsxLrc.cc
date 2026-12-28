@@ -497,6 +497,67 @@ static void test_variable_layout(const string& directory, const string& mode, co
        << "independent parity reference and repair paths" << endl;
 }
 
+// Compare every subset with full encoding. Healthy parity is deliberately
+// poisoned so an accidental rewrite cannot pass by reproducing the same bytes.
+static void test_parity_subsets(const string& directory)
+{
+  for (int k = 4; k <= 16; k += 2) {
+    mt19937 rng(k);
+    constexpr int size = 3 * 512;
+    string bytes(k * size, '\0');
+    for (auto& byte : bytes) byte = static_cast<char>(rng());
+    bufferlist raw;
+    raw.append(bytes);
+    for (int rows : {3, 4}) {
+      const bool lrc = rows == 4;
+      ErasureCodeProfile profile{{"k", to_string(k)}};
+      ErasureCodeInterfaceRef code;
+      ostringstream errors;
+      const int rc = ErasureCodePluginRegistry::instance().factory(
+        lrc ? "tsx_lrc" : "tsx", directory, profile, &code, &errors);
+      check(rc == 0, errors.str());
+      Chunks all;
+      check(code->encode(all_ids(k + rows), raw, &all) == 0, "full encode failed");
+      if (!lrc) {
+        string p0(size, '\0');
+        for (int i = 0; i < k * size; ++i) p0[i % size] ^= bytes[i];
+        check(all.at(k).to_str() == reference_parity(bytes, size, k, k) &&
+              all.at(k + 1).to_str() == p0 &&
+              all.at(k + 2).to_str() == reference_parity(bytes, size, k, k + 1),
+              "ordinary FastTT reference mismatch");
+      }
+      for (int mask = 1; mask < (1 << rows); ++mask) {
+        set<int> erased;
+        Chunks work, inputs;
+        for (int i = 0; i < k; ++i) work[i] = inputs[i] = all.at(i);
+        vector<char*> slots;
+        for (int row = 0; row < rows; ++row) {
+          const int id = k + row;
+          auto& slot = work[id];
+          slot.push_back(ceph::buffer::create_aligned(all.at(id).length(), 32));
+          slots.push_back(slot.c_str());
+          memset(slot.c_str(), 0xa5, slot.length());
+          if (mask & (1 << row)) erased.insert(id);
+          else inputs[id] = slot;
+        }
+        check(code->decode_chunks(erased, inputs, &work) == 0, "selective encode failed");
+        for (int row = 0; row < rows; ++row) {
+          const int id = k + row;
+          auto& slot = work.at(id);
+          check(slot.c_str() == slots[row], "parity slot replaced");
+          if (erased.contains(id)) {
+            check(slot.contents_equal(all.at(id)), "wrong parity or tail");
+          } else {
+            check(slot.to_str() == string(all.at(id).length(), char(0xa5)), "healthy parity modified");
+          }
+        }
+        repair(code, all, erased, true);
+      }
+    }
+  }
+  cout << "PASS tsx + tsx_lrc: 154 parity subsets, selected inputs and preallocated slots" << endl;
+}
+
 int main(int argc, char** argv)
 {
   vector<const char*> args(argv + 1, argv + argc);
@@ -534,6 +595,7 @@ int main(int argc, char** argv)
            {"l","4"}, {"mapping","DD_"}, {"layers","[]"}}) {
       load(directory, {{"mode","fasttt"}, bad}, -EINVAL);
     }
+    test_parity_subsets(directory);
     test_fasttt(directory);
     test_variable_layout(directory, "fasttt");
     return 0;

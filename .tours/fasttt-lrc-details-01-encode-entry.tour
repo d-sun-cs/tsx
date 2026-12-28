@@ -38,7 +38,7 @@
       "title": "Layout 给片号和移位",
       "file": "ErasureCodeTsxLrc.h",
       "pattern": "^  struct Layout \\{$",
-      "description": "## Layout 给片号和移位\n\n**首次用到** `ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCodePluginTsxLrc.cc` → `ErasureCodePluginTsxLrc::factory()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::init()` → `Layout::init()`  \n**定义位置** `ErasureCodeTsxLrc.h` → `ErasureCodeTsxLrc` → `Layout`\n\n`layout.k=8` 时，`globals={8,9}`，`tail_bytes=7×32=224`。两个组各占一段连续的数据编号。\n\n`parity_shift(parity,j)` 的参数是校验片号与数据片号，返回的是 32 B 符号的个数。G+ 用 `j`，G− 用 `k−1−j`，因此两个移位随数据片号向相反方向变化。\n\n例如 `k=8` 时，D3 对 G+ 返回 3（96 B），对 G− 返回 4（128 B）。对 L0 返回 0，表示同位置 XOR。对 L1 返回 −1，表示 D3 不参与这份局部校验。"
+      "description": "## Layout 给片号和移位\n\n**首次用到** `ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCodePluginTsxLrc.cc` → `ErasureCodePluginTsxLrc::factory()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::init()` → `Layout::init()`  \n**定义位置** `ErasureCodeTsxLrc.h` → `ErasureCodeTsxLrc` → `Layout`\n\n`layout.k=8` 时，`parities={8,9,10,11}`，`tail_bytes=7×32=224`。两个组各占一段连续的数据编号。\n\n`parity_shift(parity,j)` 的参数是校验片号与数据片号，返回的是 32 B 符号的个数。G+ 用 `j`，G− 用 `k−1−j`，因此两个移位随数据片号向相反方向变化。\n\n例如 `k=8` 时，D3 对 G+ 返回 3（96 B），对 G− 返回 4（128 B）。对 L0 返回 0，表示同位置 XOR。对 L1 返回 −1，表示 D3 不参与这份局部校验。"
     },
     {
       "title": "用 k/2 划分两个局部组",
@@ -55,8 +55,8 @@
     {
       "title": "固定校验编号，按需确定局部输入",
       "file": "ErasureCodeTsxLrc.cc",
-      "pattern": "^  globals = \\{k, k \\+ 1\\};$",
-      "description": "## 固定校验编号，按需确定局部输入\n\n**调用路径 · 初始化 · 记录全局片号**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCodePluginTsxLrc.cc` → `ErasureCodePluginTsxLrc::factory()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::init()` → `Layout::init()`\n\n`globals={8,9}` 记下两份 G 的片号，Redis 模式编码结束时用它指定要写尾部的校验。组内输入由片号范围和本次擦除共同决定。例如缺 D2 时，在 D0～D3 中把 D2 换成 L0 就得到四个输入。\n\n初始化在这里结束。下一步 benchmark 用返回的实例调用 `encode()`。"
+      "pattern": "^    parities\\.set\\(id\\);$",
+      "description": "## 固定校验编号，按需确定局部输入\n\n**调用路径 · 初始化 · 记录全局片号**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCodePluginTsxLrc.cc` → `ErasureCodePluginTsxLrc::factory()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::init()` → `Layout::init()`\n\n`parities` 是按物理片号标记的位表。k=8 时置位 8～11。完整编码写这四个槽，解码时先用它区分“只缺校验”和“还要解数据”。组内输入由片号范围和本次擦除共同决定。例如缺 D2 时，在 D0～D3 中把 D2 换成 L0 就得到四个输入。\n\n初始化在这里结束。下一步 benchmark 用返回的实例调用 `encode()`。"
     },
     {
       "title": "把原始缓冲交给 encode",
@@ -86,7 +86,7 @@
       "title": "编码内核取得片长",
       "file": "ErasureCodeTsxLrc.cc",
       "pattern": "^  chunk_bytes = encoded->at\\(0\\)\\.length\\(\\);$",
-      "description": "## 编码内核取得片长\n\n**调用路径 · 编码 · 进入插件**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()`\n\n基类已经准备好 `encoded[0..11]`。默认 `encoded[0]` 长 2,097,152 B，`chunk_bytes` 记录本次数据片长度。总片数与局部分组从成员 `layout` 取得。下一段从 `write_parities(*encoded)` 开始，看一次遍历怎样写四份校验。"
+      "description": "## 编码内核取得片长\n\n**调用路径 · 编码 · 进入插件**  \n`ceph_erasure_code_benchmark.cc` → `main()` → `ErasureCodeBench::run()` → `encode()`  \n↳ `ErasureCode.cc` → `ErasureCode::encode()`  \n↳ `ErasureCodeTsxLrc.cc` → `ErasureCodeTsxLrc::encode_chunks()`\n\n基类已经准备好 `encoded[0..11]`。默认 `encoded[0]` 长 2,097,152 B，`chunk_bytes` 记录本次数据片长度。总片数与局部分组从成员 `layout` 取得。下一段从 `write_parities(*encoded, layout.parities)` 开始，看一次遍历怎样写四份校验。"
     }
   ]
 }

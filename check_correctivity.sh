@@ -3,7 +3,7 @@
 set -euo pipefail
 if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
   echo "Usage: bash check_correctivity.sh [--redis] [k m [chunk-KiB=2048] [pattern=random]]"
-  echo "Default: inline 6+3 and 8+3. --redis includes all four paper configurations and 8+3 ablations."
+  echo "Default: inline 6+3 and 8+3 with both ISA matrices. --redis includes all four paper configurations and 8+3 ablations."
   exit 0
 fi
 redis=false
@@ -49,12 +49,13 @@ for pair in "${cases[@]}"; do
     '6 2') fasttt=tsx2;; '6 3'|'8 3') fasttt=tsx;; '10 4') fasttt=tsx4;;
     *) echo "Supported k,m: 6,2 / 6,3 / 8,3 / 10,4" >&2; exit 2;;
   esac
-  algorithms=("$fasttt" isa jerasure)
+  algorithms=("$fasttt" isa-reed_sol_van isa-cauchy jerasure)
+  if $redis; then algorithms=("$fasttt" isa-cauchy jerasure); fi  # Historical paper comparison
   if $redis && [[ "$pair" == '8 3' ]]; then algorithms+=(tsxnaive tsxmap tsxwin tsxmerge); fi
   for plugin in "${algorithms[@]}"; do
-    args=(-p "$plugin" -P "k=$k" -P "m=$m")
+    args=(-p "${plugin%%-*}" -P "k=$k" -P "m=$m")
     if $redis && [[ $plugin == tsx ]]; then args+=(-P mode=fasttt-redis); fi
-    case "$plugin" in isa) args+=(-P technique=cauchy);; jerasure) args+=(-P technique=cauchy_good);; esac
+    case "$plugin" in isa-*) args+=(-P "technique=${plugin#isa-}");; jerasure) args+=(-P technique=cauchy_good);; esac
     for ((e=1; e<=m; e++)); do
       cmd=(taskset -c "$cpu" "$bench" --erasure-code-dir "$plugins" "${args[@]}"
         -s "$((k*chunk*1024))" -i 1 -w decode -v -E exhaustive -e "$e"

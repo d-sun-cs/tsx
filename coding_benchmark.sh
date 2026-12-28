@@ -1,7 +1,9 @@
 #!/bin/bash
 
+legacy=false
+if [[ "$1" == --redis ]]; then legacy=true; shift; fi
 if [[ "$1" == "-h" || "$1" == "--help" ]]; then
-    echo "Usage: $0 [chunk-size-in-KB] <test-count> [k] [m]"
+    echo "Usage: $0 [--redis] [chunk-size-in-KB] <test-count> [k] [m]"
     exit 0
 fi
 
@@ -11,23 +13,20 @@ K=${3:-8}  # Default k=8
 M=${4:-3}  # Default m=3
 TOTAL_CHUNKS=$((K + M))
 
-# Define plugin names and their technique parameters
-# PLUGINS=("tsx" "isa" "jerasure" "tsxnaive" "tsxmap" "tsxwin" "tsxmerge")
-# TECHNIQUES=("null" "cauchy" "cauchy_good" "null" "null" "null" "null")
 case "$M" in
-    4)
-        PLUGINS=("tsx4" "isa" "jerasure")
-        TECHNIQUES=("null" "cauchy" "cauchy_good")
-        ;;
-    2)
-        PLUGINS=("tsx2" "isa" "jerasure")
-        TECHNIQUES=("null" "cauchy" "cauchy_good")
-        ;;
-    3|*)
-        PLUGINS=("tsx" "isa" "jerasure")
-        TECHNIQUES=("null" "cauchy" "cauchy_good")
-        ;;
+    4) fasttt=tsx4 ;;
+    2) fasttt=tsx2 ;;
+    *) fasttt=tsx ;;
 esac
+if [[ $fasttt != tsx ]] && ! $legacy; then
+    echo "Historical $fasttt requires --redis. Use m=3 for inline tails." >&2
+    exit 2
+fi
+PLUGINS=("$fasttt" isa isa jerasure)
+TECHNIQUES=("" "-P technique=reed_sol_van" "-P technique=cauchy" "-P technique=cauchy_good")
+if $legacy && [[ $fasttt == tsx ]]; then
+    TECHNIQUES[0]="-P mode=fasttt-redis"
+fi
 
 # 指定要擦除的块索引
 ERASED_IDX=(0)
@@ -46,23 +45,10 @@ CEPH_BUILD=$(cd ../../../build && pwd)
 
 export LD_LIBRARY_PATH=$CEPH_BUILD/lib:$LD_LIBRARY_PATH
 
-cd $CEPH_BUILD
-
-# 定义需要编译的目标数组
-NINJA_TARGETS=("ec_tsx" "ec_tsxse" "ec_tsxnaive" "ec_tsxmap" "ec_tsxwin" "ec_tsxmerge" "ec_tsx4" "ec_tsx2" "ceph_erasure_code_benchmark")
-
-needs_install=false
-
-for target in "${NINJA_TARGETS[@]}"; do
-    ninja_output=$(ninja "$target")
-    if [[ "$ninja_output" != *"no work to do."* ]]; then
-        needs_install=true
-    fi
-done
-
-if $needs_install; then
-    sudo ninja install
-fi
+cd "$CEPH_BUILD"
+# Retain public API timing and the same ISA-L width as the main TSX experiment.
+ninja ceph_erasure_code_benchmark_tsx "ec_$fasttt" ec_jerasure || exit 1
+bench="$CEPH_BUILD/bin/ceph_erasure_code_benchmark_tsx --erasure-code-dir $CEPH_BUILD/lib --public"
 
 # 测试命令
 echo "-------------------------------------------"
@@ -97,17 +83,13 @@ run_test() {
 warmup_test() {
     local plugin=$1
     local technique=$2
-    local cmd="$CEPH_BUILD/bin/ceph_erasure_code_benchmark -p $plugin"
-    if [ "$technique" != "null" ]; then
-        cmd+=" -P technique=$technique"
-    fi
+    local cmd="$bench -p $plugin"
+    cmd+=" $technique"
     cmd+=" -P k=$K -P m=$M -s $BUFFER_SIZE -i 2"  # 修改 m=3 -> m=$M
     $cmd > /dev/null 2>&1
-    cmd="$CEPH_BUILD/bin/ceph_erasure_code_benchmark -e 3 -w decode -p $plugin"
-    if [ "$technique" != "null" ]; then
-        cmd+=" -P technique=$technique"
-    fi
-    cmd+=" -P k=$K -P m=$M -s $BUFFER_SIZE -i 2 --erased 5"  # 修改 m=3 -> m=$M
+    cmd="$bench -e 1 -w decode -p $plugin"
+    cmd+=" $technique"
+    cmd+=" -P k=$K -P m=$M -s $BUFFER_SIZE -i 2 --erased 0"  # 修改 m=3 -> m=$M
     $cmd > /dev/null 2>&1
 }
 
@@ -128,24 +110,22 @@ for i in "${!PLUGINS[@]}"; do
     plugin="${PLUGINS[$i]}"
     technique="${TECHNIQUES[$i]}"
     # encode
-    desc="$plugin encode"
-    cmd="$CEPH_BUILD/bin/ceph_erasure_code_benchmark -p $plugin"
-    if [ "$technique" != "null" ]; then
-        cmd+=" -P technique=$technique"
-    fi
+    label=$plugin
+    if [[ $plugin == isa ]]; then label="isa-${technique#*=}"; fi
+    desc="$label encode"
+    cmd="$bench -p $plugin"
+    cmd+=" $technique"
     cmd+=" -P k=$K -P m=$M -s $BUFFER_SIZE -i $TEST_COUNT"  # 修改 m=3 -> m=$M
     run_test "$desc" "$cmd"
     # decode
-    desc="$plugin decode"
-    cmd="$CEPH_BUILD/bin/ceph_erasure_code_benchmark -e ${#ERASED_IDX[@]} -w decode -p $plugin"
-    if [ "$technique" != "null" ]; then
-        cmd+=" -P technique=$technique"
-    fi
+    desc="$label decode"
+    cmd="$bench -e ${#ERASED_IDX[@]} -w decode -p $plugin"
+    cmd+=" $technique"
     cmd+=" -P k=$K -P m=$M -s $BUFFER_SIZE -i $TEST_COUNT $ERASED_ARGS"  # 修改 m=3 -> m=$M
     run_test "$desc" "$cmd"
     echo "-------------------------------------------"
 done
 
-cd $current_dir
+cd "$current_dir"
 
 echo "All tests completed successfully!"

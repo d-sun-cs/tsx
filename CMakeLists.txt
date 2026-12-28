@@ -200,11 +200,30 @@ if(WITH_TESTS)
   target_link_libraries(ceph_erasure_code_benchmark_tsx
     ceph-common Boost::program_options global ${CMAKE_DL_LIBS})
 
+  # Private to the TSX benchmark. Keep Ceph's installed isa plugin unchanged.
+  if(WITH_EC_ISA_PLUGIN OR HAVE_NASM_X64_AVX2)
+    add_library(ec_tsx_isa_avx2 MODULE
+      ../isa/ErasureCodeIsa.cc
+      ../isa/ErasureCodeIsaTableCache.cc
+      ../isa/ErasureCodePluginIsa.cc
+      BenchIsaXor.cc
+      $<TARGET_OBJECTS:erasure_code_objs>)
+    # -mavx2 alone cannot constrain ISA-L's assembly runtime dispatcher.
+    target_compile_definitions(ec_tsx_isa_avx2 PRIVATE ec_encode_data=ec_encode_data_avx2)
+    target_compile_options(ec_tsx_isa_avx2 PRIVATE -mavx2 -O3)
+    target_link_libraries(ec_tsx_isa_avx2 PRIVATE ISAL::ISAL ${EXTRALIBS})
+    set_target_properties(ec_tsx_isa_avx2 PROPERTIES OUTPUT_NAME ec_isa
+      LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/isa-avx2")
+    add_dependencies(ceph_erasure_code_benchmark_tsx ec_tsx_isa_avx2)
+    target_compile_definitions(ceph_erasure_code_benchmark_tsx PRIVATE
+      TSX_ISA_AVX2_DIR="$<TARGET_FILE_DIR:ec_tsx_isa_avx2>")
+  endif()
+
   add_executable(ceph_test_erasure_code_tsx_lrc TestErasureCodeTsxLrc.cc)
   target_include_directories(ceph_test_erasure_code_tsx_lrc PRIVATE "${HIREDIS_INCLUDE_DIR}")
   target_link_libraries(ceph_test_erasure_code_tsx_lrc
     ceph-common global ${CMAKE_DL_LIBS} ${HIREDIS_LIB})
-  add_dependencies(ceph_test_erasure_code_tsx_lrc ec_tsx_lrc)
+  add_dependencies(ceph_test_erasure_code_tsx_lrc ec_tsx_lrc ec_tsx)
 
   add_executable(ceph_test_erasure_code_tsx_mt TestErasureCodeTsxMt.cc)
   target_include_directories(ceph_test_erasure_code_tsx_mt PRIVATE "${HIREDIS_INCLUDE_DIR}")

@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <random>
+#include <sstream>
 
 #include <boost/scoped_ptr.hpp>
 #include <boost/lexical_cast.hpp>
@@ -62,6 +63,8 @@ int ErasureCodeBench::setup(int argc, char** argv) {
      "number of encode/decode runs")
     ("plugin,p", po::value<string>()->default_value("jerasure"),
      "erasure code plugin name")
+    ("native-isa", po::bool_switch(),
+     "use the original Ceph ISA plugin instead of the benchmark's 256-bit ISA-L kernels")
     ("workload,w", po::value<string>()->default_value("encode"),
      "run either encode or decode")
     ("input-pattern", po::value<string>()->default_value("constant"),
@@ -196,6 +199,29 @@ int ErasureCodeBench::setup(int argc, char** argv) {
   verbose = vm.count("verbose") > 0 ? true : false;
   if (verbose)
     cout << "timing=" << (preallocate ? "preallocated" : "public") << endl;
+
+  // Preload under the name "isa" so LRC subcodes use the same kernels as -p isa.
+  if (plugin == "isa" || plugin == "lrc" ||
+      (plugin == "tsx_lrc" && profile.count("mode") && profile.at("mode") == "scaffold")) {
+    if (vm["native-isa"].as<bool>()) {
+      if (verbose)
+        cout << "isa_policy=ceph-native" << endl;
+    } else {
+#ifdef TSX_ISA_AVX2_DIR
+      stringstream messages;
+      int r = ErasureCodePluginRegistry::instance().preload("isa", TSX_ISA_AVX2_DIR, &messages);
+      if (r) {
+        cerr << messages.str() << endl;
+        return r;
+      }
+      if (verbose)
+        cout << "isa_policy=256 matrix=ec_encode_data_avx2 xor=xor_gen_avx" << endl;
+#else
+      cerr << "Build with WITH_EC_ISA_PLUGIN=ON for 256-bit ISA comparisons" << endl;
+      return -EINVAL;
+#endif
+    }
+  }
 
   return 0;
 }

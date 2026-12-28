@@ -1,7 +1,9 @@
 #!/bin/bash
 
+legacy=false
+if [[ "$1" == --redis ]]; then legacy=true; shift; fi
 if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
-    echo "Usage: $0 <chunk-size-in-KB> <test-count> [k]"
+    echo "Usage: $0 [--redis] <chunk-size-in-KB> <test-count> [k]"
     exit 1
 fi
 
@@ -19,13 +21,13 @@ fi
 CEPH_BUILD=$(cd ../../../build && pwd)
 export LD_LIBRARY_PATH=$CEPH_BUILD/lib:$LD_LIBRARY_PATH
 cd $CEPH_BUILD
-
-ninja_output_ec_tsx=$(ninja ec_tsx)
-ninja_output_ec_tsxse=$(ninja ec_tsxse)
-ninja_output_benchmark=$(ninja ceph_erasure_code_benchmark)
-
-if [[ "$ninja_output_ec_tsx" != *"no work to do."* || "$ninja_output_benchmark" != *"no work to do."* || "$ninja_output_ec_tsxse" != *"no work to do."* ]]; then
-    sudo ninja install
+# Retain public API timing and the same ISA-L width as the main TSX experiment.
+ninja ceph_erasure_code_benchmark_tsx ec_tsx ec_jerasure || exit 1
+bench="$CEPH_BUILD/bin/ceph_erasure_code_benchmark_tsx --erasure-code-dir $CEPH_BUILD/lib --public"
+tsx="-p tsx"
+if $legacy; then
+    ninja ec_tsxse || exit 1
+    tsx+=" -P mode=fasttt-redis"
 fi
 
 # 计算组合数 C(n, k)
@@ -85,18 +87,22 @@ run_test() {
 
 # 预热测试（保持原逻辑）
 warmup_test() {
-    $CEPH_BUILD/bin/ceph_erasure_code_benchmark -p isa -P k=$K -P m=3 -s $BUFFER_SIZE -i 2 > /dev/null
-    $CEPH_BUILD/bin/ceph_erasure_code_benchmark -e 3 -w decode -p isa -P k=$K -P m=3 -s $BUFFER_SIZE -i 2 --erased 5 --erased 6 --erased 7 > /dev/null
-    $CEPH_BUILD/bin/ceph_erasure_code_benchmark -p tsx -P k=$K -P m=3 -s $BUFFER_SIZE -i 2 > /dev/null
-    $CEPH_BUILD/bin/ceph_erasure_code_benchmark -e 3 -w decode -p tsx -P k=$K -P m=3 -s $BUFFER_SIZE -i 2 --erased 5 --erased 6 --erased 7 > /dev/null
-    $CEPH_BUILD/bin/ceph_erasure_code_benchmark -p tsxse -P k=$K -P m=3 -s $BUFFER_SIZE -i 2 > /dev/null
-    $CEPH_BUILD/bin/ceph_erasure_code_benchmark -e 3 -w decode -p tsxse -P k=$K -P m=3 -s $BUFFER_SIZE -i 2 --erased 5 --erased 6 --erased 7 > /dev/null
+    for technique in reed_sol_van cauchy; do
+        $bench -p isa -P technique=$technique -P k=$K -P m=3 -s $BUFFER_SIZE -i 2 > /dev/null
+        $bench -e 3 -w decode -p isa -P technique=$technique -P k=$K -P m=3 -s $BUFFER_SIZE -i 2 --erased 5 --erased 6 --erased 7 > /dev/null
+    done
+    $bench $tsx -P k=$K -P m=3 -s $BUFFER_SIZE -i 2 > /dev/null
+    $bench -e 3 -w decode $tsx -P k=$K -P m=3 -s $BUFFER_SIZE -i 2 --erased 5 --erased 6 --erased 7 > /dev/null
+    if $legacy; then
+        $bench -p tsxse -P k=$K -P m=3 -s $BUFFER_SIZE -i 2 > /dev/null
+        $bench -e 3 -w decode -p tsxse -P k=$K -P m=3 -s $BUFFER_SIZE -i 2 --erased 5 --erased 6 --erased 7 > /dev/null
+    fi
 }
 
 warmup_test
 
 # 解码测试命令模板（使用per_case_count）
-DECODE_CMD="$CEPH_BUILD/bin/ceph_erasure_code_benchmark -w decode -P k=$K -P m=3 -s $BUFFER_SIZE -i $per_case_count -E exhaustive"
+DECODE_CMD="$bench -w decode -P k=$K -P m=3 -s $BUFFER_SIZE -i $per_case_count -E exhaustive"
 
 # 输出测试次数信息
 echo "-------------------------------------------"
@@ -110,16 +116,20 @@ echo "K: $K"
 
 # 正常测试部分
 echo "-------------------------------------------"
-run_test "TSX encode" "$CEPH_BUILD/bin/ceph_erasure_code_benchmark -p tsx -P k=$K -P m=3 -s $BUFFER_SIZE -i $TEST_COUNT"
-run_test "TSX exhaustive decode" "$DECODE_CMD -p tsx" 1
+run_test "TSX encode" "$bench $tsx -P k=$K -P m=3 -s $BUFFER_SIZE -i $TEST_COUNT"
+run_test "TSX exhaustive decode" "$DECODE_CMD $tsx" 1
 echo "-------------------------------------------"
-run_test "ISA encode" "$CEPH_BUILD/bin/ceph_erasure_code_benchmark -p isa -P k=$K -P m=3 -s $BUFFER_SIZE -i $TEST_COUNT"
-run_test "ISA exhaustive decode" "$DECODE_CMD -p isa" 1
+for technique in reed_sol_van cauchy; do
+    run_test "ISA $technique encode" "$bench -p isa -P technique=$technique -P k=$K -P m=3 -s $BUFFER_SIZE -i $TEST_COUNT"
+    run_test "ISA $technique exhaustive decode" "$DECODE_CMD -p isa -P technique=$technique" 1
+done
 echo "-------------------------------------------"
-run_test "TSXSE encode" "$CEPH_BUILD/bin/ceph_erasure_code_benchmark -p tsxse -P k=$K -P m=3 -s $BUFFER_SIZE -i $TEST_COUNT"
-run_test "TSXSE exhaustive decode" "$DECODE_CMD -p tsxse" 1
-echo "-------------------------------------------"
-run_test "jerasure encode" "$CEPH_BUILD/bin/ceph_erasure_code_benchmark -p jerasure -P technique=reed_sol_van -P k=$K -P m=3 -s $BUFFER_SIZE -i $TEST_COUNT"
+if $legacy; then
+    run_test "TSXSE encode" "$bench -p tsxse -P k=$K -P m=3 -s $BUFFER_SIZE -i $TEST_COUNT"
+    run_test "TSXSE exhaustive decode" "$DECODE_CMD -p tsxse" 1
+    echo "-------------------------------------------"
+fi
+run_test "jerasure encode" "$bench -p jerasure -P technique=reed_sol_van -P k=$K -P m=3 -s $BUFFER_SIZE -i $TEST_COUNT"
 run_test "jerasure exhaustive decode" "$DECODE_CMD -p jerasure -P technique=reed_sol_van" 1
 echo "-------------------------------------------"
 
