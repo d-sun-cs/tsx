@@ -64,7 +64,7 @@ int ErasureCodeBench::setup(int argc, char** argv) {
     ("plugin,p", po::value<string>()->default_value("jerasure"),
      "erasure code plugin name")
     ("native-isa", po::bool_switch(),
-     "use the original Ceph ISA plugin instead of the benchmark's 256-bit ISA-L kernels")
+     "compatibility option: the installed Ceph ISA plugin is always used")
     ("workload,w", po::value<string>()->default_value("encode"),
      "run either encode or decode")
     ("input-pattern", po::value<string>()->default_value("constant"),
@@ -168,13 +168,24 @@ int ErasureCodeBench::setup(int argc, char** argv) {
     return -EINVAL;
   }
 
-  try {
-    k = stoi(profile["k"]);
-    m = stoi(profile["m"]);
-  } catch (const std::logic_error& e) {
-    cout << "Invalid k and/or m: k=" << profile["k"] << ", m=" << profile["m"]
-         << " (" << e.what() << ")" << endl;
-    return -EINVAL;
+  // Custom LRC profiles specify the layout instead of k, m and l.
+  if (plugin == "lrc" && profile.count("mapping") && profile.count("layers")) {
+    if (profile.count("k") || profile.count("m") || profile.count("l")) {
+      cerr << "use mapping/layers without k, m or l" << endl;
+      return -EINVAL;
+    }
+    const auto& layout = profile.at("mapping");
+    k = std::count(layout.begin(), layout.end(), 'D');
+    m = layout.size() - k;
+  } else {
+    try {
+      k = stoi(profile["k"]);
+      m = stoi(profile["m"]);
+    } catch (const std::logic_error& e) {
+      cout << "Invalid k and/or m: k=" << profile["k"] << ", m=" << profile["m"]
+           << " (" << e.what() << ")" << endl;
+      return -EINVAL;
+    }
   }
   if (k <= 0) {
     cout << "parameter k is " << k << ". But k needs to be > 0." << endl;
@@ -200,28 +211,8 @@ int ErasureCodeBench::setup(int argc, char** argv) {
   if (verbose)
     cout << "timing=" << (preallocate ? "preallocated" : "public") << endl;
 
-  // Preload under the name "isa" so LRC subcodes use the same kernels as -p isa.
-  if (plugin == "isa" || plugin == "lrc" ||
-      (plugin == "tsx_lrc" && profile.count("mode") && profile.at("mode") == "scaffold")) {
-    if (vm["native-isa"].as<bool>()) {
-      if (verbose)
-        cout << "isa_policy=ceph-native" << endl;
-    } else {
-#ifdef TSX_ISA_AVX2_DIR
-      stringstream messages;
-      int r = ErasureCodePluginRegistry::instance().preload("isa", TSX_ISA_AVX2_DIR, &messages);
-      if (r) {
-        cerr << messages.str() << endl;
-        return r;
-      }
-      if (verbose)
-        cout << "isa_policy=256 matrix=ec_encode_data_avx2 xor=xor_gen_avx" << endl;
-#else
-      cerr << "Build with WITH_EC_ISA_PLUGIN=ON for 256-bit ISA comparisons" << endl;
-      return -EINVAL;
-#endif
-    }
-  }
+  if (verbose && (plugin == "isa" || plugin == "lrc"))
+    cout << "isa_policy=ceph-native" << endl;
 
   return 0;
 }

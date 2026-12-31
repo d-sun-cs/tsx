@@ -35,15 +35,16 @@ cmake -S "$ceph" -B "$build" -G Ninja \
   -DWITH_JAEGER=OFF -DWITH_LTTNG=OFF -DWITH_BABELTRACE=OFF -DWITH_OPENLDAP=OFF \
   -DWITH_SYSTEMD=OFF -DWITH_LIBURING=OFF -DWITH_BLUESTORE=OFF -DWITH_CCACHE=OFF
 cmake --build "$build" --parallel "$jobs" --target \
-  ceph_erasure_code_benchmark_tsx ec_tsx ec_tsx2 ec_tsx4 ec_tsxse \
-  ec_tsxnaive ec_tsxmap ec_tsxwin ec_tsxmerge ec_isa ec_jerasure \
+  ceph_erasure_code_benchmark_tsx ceph_erasure_code_benchmark_tsx_peers ec_tsx ec_tsx2 ec_tsx4 ec_tsxse \
+  ec_tsxnaive ec_tsxmap ec_tsxwin ec_tsxmerge ec_isa ec_lrc ec_jerasure \
   ec_tsx_lrc ceph_test_erasure_code_tsx_lrc ec_tsx_mt ceph_test_erasure_code_tsx_mt
-# Install only these three plugin subdirectories, not the whole Ceph project.
-for plugin in tsx isa jerasure; do
+# Install only these plugin subdirectories, not the whole Ceph project.
+for plugin in tsx isa lrc jerasure; do
   cmake -P "$build/src/erasure-code/$plugin/cmake_install.cmake"
 done
 echo "Installed EC plugins: $prefix/lib/ceph/erasure-code"
 echo "Benchmark: $build/bin/ceph_erasure_code_benchmark_tsx"
+echo "Native plugin comparison: $build/bin/ceph_erasure_code_benchmark_tsx_peers"
 echo "FastTT-LRC tests: bash $tsx/check_lrc.sh"
 echo "LRC in-memory benchmark: bash $tsx/coding_benchmark_lrc.sh"
 echo "Multithreaded FastTT in-memory tests: bash $tsx/coding_benchmark_mt.sh"

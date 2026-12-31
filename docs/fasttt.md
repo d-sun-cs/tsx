@@ -1,6 +1,6 @@
 # FastTT 设计与开发指南
 
-修订 **r104** · 2026-12-28 · Ceph v18.2.7 · AVX2
+修订 **r105** · 2026-12-31 · Ceph v18.2.7 · FastTT AVX2 / ISA-L 原生分派
 
 **当前只推进 FastTT-LRC 的系统级优化。** 先看[论文边界](#1-论文范围与下一步)，读实现从[一次修复](#2-一次修复怎样用到四份校验)开始。修改解码前先看[跨窗依赖](#3-初始化与消元的进度)。接手工作区时核对下表，再按[构建与测试](#5-工作区与复现)复现，已有结论见[验证记录](#6-验证记录)。
 
@@ -10,8 +10,8 @@
 | --- | --- |
 | 父仓库 | 官方 Ceph `v18.2.7@6b0e988052ec84cf2d4a54ff9bbbc5e720b621ad`，detached HEAD。父树只改 `src/erasure-code/CMakeLists.txt` |
 | 插件仓库 | `src/erasure-code/tsx` 是独立 Git 仓库 `d-sun-cs/tsx`，分支 `research/ceph-v18.2.7`。接手时用 `git status --short --branch` 核对本地与远端跟踪分支 |
-| 插件与实验 | 普通 `tsx` 和 `tsx_lrc` 默认片内尾部，固定擦除与编码默认预分配。r99 的 TSX benchmark 默认使用独立的 256 位 ISA 对照，保留官方插件。用 `-v` 核对 `isa_policy=256` |
-| 当前结论 | r103 两版已安装。r104 直接对照只补 G 的配对耗时差在 0.13% 内。G± 加一份同列校验时，LRC 补 L0 省 3.09%，补 L1 省 0.97%。含数据丢失的 224 项速度仍为 r101 历史结果，详见第 6 节 |
+| 插件与实验 | 普通 `tsx` 和 `tsx_lrc` 默认片内尾部，固定擦除与编码默认预分配。原生 `isa` 与 `lrc` 从 Ceph 插件目录加载，保留自动指令选择。用 `-v` 核对 `isa_policy=ceph-native` |
+| 当前结论 | 8+2+2 是数据局部布局，任意三缺可修，四缺可修 425/495。r105 已完成原生插件覆盖和交集计时。普通 FastTT 对照仍区分 r101 含数据和 r104 纯校验，未混用批次 |
 | 实验边界 | 单机内存 benchmark，k 取 4～16 的偶数。每实例串行，整次恢复所有模拟丢失片。每片主区 2 MiB，符号 256 位（32 B）。不启动集群，不假设真实 OSD 部分请求、同实例并发或持久化已验证 |
 
 ## 1 论文范围与下一步
@@ -23,9 +23,11 @@
 
 **研究边界。** 去掉局部组，换回普通 FastTT 的同列校验 P0，方法还能原样成立吗？若能，归入通用实现技巧。连续复制、循环展开、判断外提、寄存器复用等用于公平对照，不单列为论文创新。多线程 `tsx_mt` 暂缓。非研究重点保留能说明方法、验证正确性和公平计时的最小实现，例如只提前一窗。
 
-### 创新点一 · 用局部校验缩小联合解码的更新范围
+**分类。** 8+2+2 的两个 G 都在局部组外。按 [Azure LRC](https://www.usenix.org/system/files/conference/atc12/atc12-final181_0.pdf#page=2) 对应 8 数据、2 局部、2 全局，按 [Gopalan 等的 data-local 定义](https://arxiv.org/pdf/1307.4150#page=3) 是 `(k,r,h)=(8,4,2)` 的分组。单数据片修复只读 4 片。整片最小距离为 4，改变 D0 只影响 D0、L0、G±。四缺能修当且仅当两个五片组各有缺片，L 也计入。实测覆盖符合该分组的最大可恢复性判据，限本配置和含尾部的整片擦除。不要外推成任意四缺、一般标量码定理或故障概率。
 
-**观察。** 本组 L 单独解不了多片时，仍能参与全局求解。[Azure LRC §2.2.1](https://www.usenix.org/system/files/conference/atc12/atc12-final181_0.pdf#page=3) 也使用局部方程。这里要利用的是 L 只覆盖本组，因而在移位消元的代入和反馈中都能省去组外更新。分层过滤决定谁独立修复、谁参与联立。
+### 创新点一 · 分层过滤并保留局部方程参与联解
+
+**观察。** 本组 L 单独解不了多片时，仍能参与全局求解。[Azure LRC 第 2.2.1 节](https://www.usenix.org/system/files/conference/atc12/atc12-final181_0.pdf#page=3) 也使用局部方程。这里要利用的是 L 只覆盖本组，因而在移位消元的代入和反馈中都能省去组外更新。每组最多分担一个缺片。单缺独立修，多缺保留 L 参加联解，减少不必要的组外更新。只说明这条系统设计理由，不声称所有机器上耗时最优。
 
 **已实现。** 以同组缺 D0、D1、D2 为例。**Init** 将 G+、L0、G− 分别对齐到 D0、D1、D2 的最终地址。**Subs** 仅将 D3 代入 L0，D4～D7 仍参与 G。**Elim** 从 G± 取到两端后，只在所属组的 L 中消去它们，得到 `D1[t] = L0[t] ⊕ D3[t] ⊕ D0[t] ⊕ D2[t]`。两组各缺两片时，两份 L 分别接收本组端点。见 [组内代入](../ErasureCodeTsxLrcDecode.cc#L300) 和 [同组反馈](../FastTTDecode.h#L163)。
 
@@ -43,7 +45,7 @@
 
 **实现与边界。** [按组分派](../ErasureCodeTsxLrcDecode.cc#L422) 复用选片决定，独立任务走[垂直遍历](../ErasureCodeTsxLrcDecode.cc#L306)，其余组走[水平遍历](../ErasureCodeTsxLrcDecode.cc#L288)。独立重建 L 时只把原数据送给 G。独立求解时输出每符号 0 读 1 写，联合方程和待重建的 G 仍要反复更新。第 6 节给出 r90 对照。下一步若要分别归因，需单测四输入展开带来的收益。
 
-**对照口径。** 以普通 8+3 的全部擦除组合为基准，8+2+2 多一片存储，P0 映射到 L0。两版均用片内尾部和预分配，共通路径用各自已验证的高效实现。目标是 224 种含数据片请求逐项中位耗时更短，7 种纯校验另列。仅补 G 时两版计算相同。三校验主测中只补 G± 和 L0，L1 保持不变。另用 L1 替换 L0 做对称性复测。共享编码内核的改进不列为 LRC 独有创新。归因时保持 Init、Subs、Elim 的通用实现一致，只改局部组相关因素。组级 TPS 见第 6 节 r90 与 r92。对比 ISA 时统一 256 位，固定配置首选 Vandermonde，同时报告 Cauchy。逐场景取两者较短的中位耗时作为强对照，明确它是不同矩阵的择优结果，不能拼成同一码字。原生自动分派分列。
+**比较原则。** 普通 FastTT 对照沿用 P0 → L0 的配对和相同实现优化。对 RS 同时报告 8+3（同为任意三缺可修）和 8+4（同为四份校验），LRC 的两份 G 合计另有 448 B 尾部。先列含校验的全部恢复范围，再按双方可修的相同数据片号配对计时。Vandermonde 与 Cauchy 各自固定，报告同一批中平均更快的一种并保留另一种。只用 Ceph 安装的原生插件，不复制、改写或限制 ISA-L，不在外部另做矩阵联解。
 
 **访存口径。** B 为每片主区字节数，k 为数据片数，r=k/2 为每组数据片数。分阶段统计分片缓冲区的逻辑读写，另列不同输入片数，不据此推算 DRAM 流量。以 D0、D1 同缺为例，Subs 中两版都读 (k−2)B 幸存数据并更新 G+。同列目标 P0 需更新 (k−2)B，L0 只需 (r−2)B，每次更新各读写一次。忽略移位边界，Subs 总量由 5(k−2)B 降到 (3k+2r−10)B，同为 Θ(kB)，省 2(k−r)B。
 
@@ -269,10 +271,24 @@ bash check_lrc.sh
 bash coding_benchmark_lrc.sh 2048 20
 ```
 
-- [`recmake.sh`](../recmake.sh) 调 [`update_cmake.sh`](../update_cmake.sh) 应用 `ceph-v18.2.7.patch`。父仓库接入集中在此脚本，当前只需 CMake 一处。迁移旧接入时会复原脚本可识别的基类、benchmark 和 BuildBoost 改动，遇冲突先核对。只构建所需纠删码目标并安装 TSX、ISA、Jerasure，构建列表仍含历史多线程目标。
+- [`recmake.sh`](../recmake.sh) 调 [`update_cmake.sh`](../update_cmake.sh) 应用 `ceph-v18.2.7.patch`。父仓库接入集中在此脚本，当前只需 CMake 一处。迁移旧接入时会复原脚本可识别的基类、benchmark 和 BuildBoost 改动，遇冲突先核对。只构建所需纠删码目标并安装 TSX、ISA、LRC、Jerasure，构建列表仍含历史多线程目标。
 - [`check_lrc.sh`](../check_lrc.sh) 运行 [接口测试](../TestErasureCodeTsxLrc.cc)，需同时构建普通版和 LRC。[`coding_benchmark_lrc.sh`](../coding_benchmark_lrc.sh) 使用 `build/bin/ceph_erasure_code_benchmark_tsx`。官方 v18.2.7 工具按 `k+m` 请求输出，默认布局会漏掉 10、11 号 L。TSX 工具用 `get_chunk_count()` 取全部片并支持选片和逐字节校验。
 - LRC 脚本默认每片 2048 KiB，每项 2000 次。穷举一至三擦除并测典型四擦除。输出 `checks.csv`、`results.csv`、`commands.log`。`stripe_GiB_s` 按 8 个数据片的总量计算。`helper_bytes` 仅指另做正确性检查时的选片字节。
 - 构建目录可设绝对路径 `BUILD_DIR`。安装目录默认为 `/usr/local/lib/ceph/erasure-code`，可统一设置绝对 `INSTALL_PREFIX` 或用 `PLUGIN_DIR` 指定测试插件。脚本可设 `CPU` 和 `RESULT_DIR`，默认取可用最小 CPU、单线程，结果写入 `local_workspace/ec-tests/` 下独立目录。
+
+### 原生 ISA-L 与 FastTT-LRC 的交集测试
+
+在容器的 TSX 根运行，CPU 57 换成可用核。首个参数为 0 时只核对恢复范围。
+
+```bash
+export PLUGIN_DIR=/usr/local/lib/ceph/erasure-code OMP_NUM_THREADS=1
+mkdir -p /ceph/local_workspace/ec-tests
+out=$(mktemp -d /ceph/local_workspace/ec-tests/native-peers-XXXXXXXX)
+taskset -c 57 /ceph/build/bin/ceph_erasure_code_benchmark_tsx_peers 5 24 >"$out/raw.csv" 2>"$out/peers.log"
+python3 summarize_lrc_peers.py "$out/raw.csv"
+```
+
+[对照程序](../BenchLrcPeers.cc) 枚举一至四缺，`minimum_to_decode` 选片后用 `decode` 还原并逐片核对。原生 LRC 若不能一次补齐，先修数据和 G，再用已验证的分片重建 L。按 [Ceph 的 layers 配置](https://docs.ceph.com/en/reef/rados/operations/erasure-code-lrc/) 测局部组含 G 和只保护数据两种布局。不可修组合的选片失败会写日志。[汇总脚本](../summarize_lrc_peers.py) 独立检查每种组合，输出 `coverage.csv`、按角色对齐的 `four_loss.csv` 和测速时的 `paired.csv`。`1-3` 为三方同样的 92 种，`all` 为各自的交集，`encode` 单列。
 
 ### 分开测分片计算和公开接口
 
@@ -289,12 +305,12 @@ python3 coding_benchmark_lrc_compare.py
 ```
 
 - [LRC 脚本](../coding_benchmark_lrc.sh) 先用随机输入选片校验，再用全部幸存片计时，含七项映射的纯校验组合与四份校验全丢。[普通版脚本](../coding_benchmark_cases.sh) 对照 6+3 或 8+3 的 TSX、ISA reed_sol_van、ISA cauchy、Jerasure cauchy_good。[正确性脚本](../check_correctivity.sh) 默认验证这两个布局的四种配置，共 1440 例。
-- **ISA 对照。** [TSX benchmark](../ceph_erasure_code_benchmark.cc) 在计时前预载构建目录下的专用 ISA 插件，直接使用 Ceph 的 ISA 源码和同版 ISA-L。矩阵计算指定 `ec_encode_data_avx2`，单校验与 Vandermonde 单片 XOR 路径从 Ceph SSE2 换成 [ISA-L 的 256 位 xor_gen_avx](../BenchIsaXor.cc)。原生 LRC 中的 ISA 子码和历史 `mode=scaffold` 同样适用。只在复核官方行为时指定 `--native-isa`，此时按 `--erasure-code-dir` 加载原插件。
+- **ISA 对照。** [TSX benchmark](../ceph_erasure_code_benchmark.cc) 默认加载原生插件。`--native-isa` 仅兼容旧命令。低层 LRC 配置用 `mapping` 和 `layers` 指明每层的插件、矩阵和分组，勿混传 `k/m/l`。
 - **计时选择。** `tsx`、`tsx_lrc`、`isa`、`jerasure`在 TSX benchmark 编码或固定 `--erased` 时自动预分配。用 `-v` 核对 `timing=preallocated` 或 `timing=public`。两个 Shell 测速脚本也会写 `timing_scope`。旧的 `--preallocate` 仍可用。
 - **例外。** `--public` 指定公开接口，仍用片内尾部。LRC 脚本此时还包括选片。随机擦除、穷举、`--use-minimum` 或 Redis 自动走公开接口。真实尾部读写仍计时。脚本里的 `--redis` 才启用外部存储。
 - [8+3 对 8+2+2](../coding_benchmark_lrc_compare.py) 默认执行 `mapped`。仅改变计时范围用 `python3 coding_benchmark_lrc_compare.py --public`。以下为该套对照的规则。
 - **映射。** 原版全部 11 + 55 + 165 组一至三片擦除，另测编码。D 与 G+ 编号不变，G− 从 10 变成 9，P0 从 9 映到 10 号 L0，L1 始终健康。比如 D4、P0 对应 D4、L0，L1 能修 D4。P0 覆盖八片，L0 只覆盖前四片，因此单列含 P0 的 56 种。随机正确性检查还覆盖 LRC 多出的 67 种含 L1 的一至三缺，性能不测这 67 种或四缺。
-- **范围。** 两版都不开 `--use-minimum`。[`run_preallocated`](../ceph_erasure_code_benchmark.cc#L257) 按一次参考编码的实际片长分配独立输出，预热后仅计时 `encode_chunks` 或 `decode_chunks`。计时后 `--verify` 比对内容和输出地址。保留真实的尾部读写以及插件内部计算。公开接口另含 Ceph 分配和扩容。
+- **范围。** 两版都不开 `--use-minimum`。[`run_preallocated`](../ceph_erasure_code_benchmark.cc#L248) 按一次参考编码的实际片长分配独立输出，预热后仅计时 `encode_chunks` 或 `decode_chunks`。计时后 `--verify` 比对内容和输出地址。保留真实的尾部读写以及插件内部计算。公开接口另含 Ceph 分配和扩容。
 - **日志。** `commands.log` 记录命令，`times.csv` 保留每轮，`summary.csv` 记录传入片号和字节数，`paired.csv` 同行列出两侧片名和编号。正的 `time_saved_pct` 表示节省。传入字节数不能当成 CPU 实际读取量。`single` 测单缺，`extended` 测二、三缺。`controls` 经公开接口选片，`tails` 使用全部幸存片。
 
 **单独复现第 3 节的 D2、D3 跨窗例子。** 输入 `8 × 65 × 32 = 16640 B`，每片 65 个符号，末窗只剩一个符号。这是正确性测试。
@@ -342,9 +358,14 @@ done
 
 ## 6 验证记录
 
-以下证据均在本机 Ceph 根的 `local_workspace/ec-tests/`。缺少本地日志时按第 5 节复测。记录 CPU、绑核、编译器、SIMD、输入与种子、预热和轮次、擦除目标、选片集合、尾部模式、计时范围及吞吐分母。随机数据验证与常量输入计时分开。ISA-L 对照使用独立插件，限双方可恢复的相同用例，普通 8+4 的容错口径不同。
+以下证据均在 Ceph 根的 `local_workspace/ec-tests/`。缺少本地日志时按第 5 节复测，区分版本、绑核、输入、尾部、计时范围与统计方式。
 
 ### 当前验证与实验边界
+
+**r105 原生插件。** `native-peers-20261231-nh0ta2Cq/`，基于 `590eb71` 新增对照程序。9 种配置共 6673 项。FastTT-LRC 三缺 220/220、四缺 425/495。原生 LRC 含 G 为 200、145 种，只保护数据为 188、181 种。按 G0/G1 对齐 G±，含 G 的 145 种中有 20 种 FastTT-LRC 不能修，例如 D0、D1、L0、G1 同缺。区分现有插件能力与编码理论上限。
+
+- Xeon Platinum 8358 核 57，固定随机输入，2 MiB/片，全部幸存片和预分配输出。预热 2 次，5 轮各 24 次，随机轮换，仅计分片接口。按组合取中位数再等权平均。92 种纯数据一至三缺，FastTT-LRC 722.8 μs，RS 8+3、8+4 的 Cauchy 为 866.9、877.1 μs。加入双方可修的 68 种数据四缺后，相对 RS 8+4 的 160 种均值降 15.58%。
+- 同组双缺比 RS 8+3 Cauchy 慢 1.99%。对照同分组的原生 LRC Vandermonde，单缺和两组各一缺慢 9.34% 和 10.42%，跨组三缺快 25.59%。不能以交集均值代替实际负载收益。
 
 **r104 两版直接对照。** `fasttt-parity-check-20261228-VCxnGyXQ/summary.csv`。沿用 r103 已安装插件。CPU 6、AVX2、每片 2 MiB、随机输入、预分配、全部幸存片。每项同址交错 48 组，每组按 ABBA 或 BAAB 各段 32 次，先在组内求各版均值，再取组间 `1−LRC耗时/普通版耗时` 的中位数。普通版 7 种、LRC 15 种纯校验组合均通过预分配和选片两种路径的逐字节检查。
 
@@ -360,9 +381,7 @@ done
 
 - **主测。** CPU 57，`mapped --rounds 4 --iterations 64`，见 `overview.csv` 与 `lrc-mapped-tn9wvft_/paired.csv`。含数据片的 224 项按各项中位数等权平均为 1.000 → 0.821 ms，222 项四轮都快，最小中位降幅 D5、D7 为 1.27%。同组双数据片 12 项平均省 4.89%，跨组 16 项省 22.48%。7 项纯校验中 4 项更快，另 3 项慢 0.71%～0.93%。编码额外耗时 7.58%。`close-summary.csv` 为 5 项随机输入复测（9 轮 × 256 次）。不能推断每次请求都更快。
 - **归因。** 同核随机输入 `cpu57-summary.csv`（7 轮 × 160 次），缺 D0、D1，原版 → Init → 再加 Subs → 再加 Elim 为 1107 → 1076 → 861 → 802 µs，最大变化在 Subs。最终两版共用整个水平循环，反汇编排除地址后指令相同。`final-summary.csv`（7 轮 × 240 次）旧普通版 1086.04、新普通版 799.10、LRC 766.88 µs。普通版省 26.42%，LRC 在新基线之上再省 4.03%。早期 `isa-xor-20261227-VJAykcJ1/ab.csv` 的 23.01% 包含通用实现差距，仅作历史对照。
-- **ISA 矩阵。** `isa-summary.csv`，CPU 21，7 轮 × 240 次，独立 256 位插件。8+3 单缺 D0 和第一校验时，Vandermonde 走纯 XOR，较 Cauchy 省 5.24% 和 10.49%。编码和缺 D0、D1 的中位差不足 1%。此处为普通 ISA，不代表 LRC 子码组合。
-
-**r99 统一位宽。** `isa-256-20261228-28W579lq/`。Ceph 的 32 B 对齐不限制 SIMD 位宽。原生 ISA 在本机可选 512 位矩阵内核，12 月 27 日的 ISA 数据不作等位宽对照。新基线通过 1080 例常规回归和 231 例 Vandermonde 8+3 验证。复测见 `summary.csv`，每片 2 MiB，CPU 21，5 轮 × 200 次，`ISA-layered` 为旧分层基线。
+- **旧 ISA 数据。** r99 至 r101 使用 TSX 另构建的 256 位对照，已停用。历史目录 `isa-256-20261228-28W579lq/` 和 r101 的 `isa-summary.csv` 不混入原生对照。
 
 **r98 单片快速路径。** 目录 `tsx-single-r98-20261225-YnlxCU5G/`，见 `fasttt-231.html`、`single-summary.csv` 和 `same-results.csv`。CPU 63，2 MiB/片，无 Redis，预分配。执行 `python3 coding_benchmark_lrc_compare.py mapped --rounds 4 --iterations 64`，按每个组合的耗时中位数等权平均，普通版 1.213 → LRC 0.796 ms（省 34.44%），231/231 种中位耗时更短。G− 在四轮中两次领先，不能推断每轮都能领先。编码单列，额外耗时 3.52%。
 

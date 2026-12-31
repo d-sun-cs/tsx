@@ -63,10 +63,10 @@ measure() {
   fi
   local isa_policy=
   if [[ $plugin == isa-* ]]; then
-    grep -q '^isa_policy=256 ' "$stem.warmup.log" || {
-      echo "Rebuild ceph_erasure_code_benchmark_tsx to enable the 256-bit ISA baseline" >&2; exit 1;
+    grep -q '^isa_policy=ceph-native$' "$stem.warmup.log" || {
+      echo "Rebuild ceph_erasure_code_benchmark_tsx to use the installed Ceph ISA plugin" >&2; exit 1;
     }
-    isa_policy=256
+    isa_policy=ceph-native
   fi
   awk -v isa="$isa_policy" -v scope="$scope" -v p="$plugin" -v k="$k" -v m="$m" -v w="$work" -v d="$data" -v c="$parity" \
     -v expected="$((iterations*k*chunk))" '
